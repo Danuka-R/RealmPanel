@@ -1,0 +1,51 @@
+{
+  "expo": {
+    "name": "RealmPanel",
+    "slug": "realmpanel",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "realmpanel",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#070d18",
+    "icon": "./assets/icon.png",
+    "platforms": [
+      "android"
+    ],
+    "android": {
+      "package": "com.danukar.realmpanel",
+      "versionCode": 1,
+      "allowBackup": false,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0b1627"
+      },
+      "edgeToEdgeEnabled": true
+    },
+    "plugins": [
+      "expo-status-bar",
+      "expo-secure-store",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 190,
+          "resizeMode": "contain",
+          "backgroundColor": "#070d18"
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "2f535ded-4a69-47dd-80df-5df99b02509b"
+      }
+    }
+  }
+}
