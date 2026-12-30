@@ -1,0 +1,23 @@
+{
+  "name": "realmpanel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "RealmPanel - self-hosted control panel for Minecraft Java servers (Fastify backend, React web panel, Expo Android app)",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "install:all": "npm --prefix backend ci && npm --prefix web ci && npm --prefix android install",
+    "build": "npm --prefix backend run build && npm --prefix web run build",
+    "typecheck": "npm --prefix backend run typecheck && npm --prefix web run typecheck && npm --prefix android run typecheck",
+    "lint": "npm --prefix backend run lint && npm --prefix web run lint",
+    "test": "npm --prefix backend test",
+    "test:live": "npm --prefix backend run test:live",
+    "verify": "npm run typecheck && npm run lint && npm run test && npm run build",
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:web": "npm --prefix web run dev",
+    "start": "npm --prefix backend start",
+    "android:start": "npm --prefix android run start",
+    "android:export": "npm --prefix android run export:android"
+  }
+}

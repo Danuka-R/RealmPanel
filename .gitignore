@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-export/
+*.tsbuildinfo
+
+# Local runtime data (database, servers, worlds, backups)
+data/
+backend/data/
+
+# Logs and local environment files
+*.log
+npm-debug.log*
+.env
+.env.*
+!.env.example
+
+# Editors / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Android build output and signing secrets (never commit these)
+android/.expo/
+android/android/
+android/ios/
+android/*.jks
+android/*.keystore
+android/*.p8
+android/*.p12
+android/*.key
+android/*.mobileprovision
+android/.gradle/
