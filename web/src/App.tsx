@@ -1,7 +1,8 @@
 import { Navigate, Outlet, Route, BrowserRouter, Routes, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './auth';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { AppShell, Brand } from './components/Layout';
-import { Spinner } from './ui';
+import { ConfirmProvider, Spinner, ToastProvider } from './ui';
 import { SetupPage } from './pages/SetupPage';
 import { LoginPage } from './pages/LoginPage';
 import { ServersPage } from './pages/ServersPage';
@@ -54,23 +55,29 @@ function LoginRoute() {
 
 export default function App() {
   return (
-    <BrowserRouter>
-      <AuthProvider>
-        <Routes>
-          <Route path="/setup" element={<SetupRoute />} />
-          <Route path="/login" element={<LoginRoute />} />
-          <Route element={<RequireAuth />}>
-            <Route element={<AppShell />}>
-              <Route index element={<ServersPage />} />
-              <Route path="servers/new" element={<CreateServerPage />} />
-              <Route path="servers/:id" element={<ServerPage />} />
-              <Route path="account" element={<AccountPage />} />
-              <Route path="admin" element={<AdminPage />} />
-              <Route path="*" element={<NotFoundPage />} />
-            </Route>
-          </Route>
-        </Routes>
-      </AuthProvider>
-    </BrowserRouter>
+    <ErrorBoundary>
+      <BrowserRouter>
+        <AuthProvider>
+          <ToastProvider>
+            <ConfirmProvider>
+              <Routes>
+                <Route path="/setup" element={<SetupRoute />} />
+                <Route path="/login" element={<LoginRoute />} />
+                <Route element={<RequireAuth />}>
+                  <Route element={<AppShell />}>
+                    <Route index element={<ServersPage />} />
+                    <Route path="servers/new" element={<CreateServerPage />} />
+                    <Route path="servers/:id" element={<ServerPage />} />
+                    <Route path="account" element={<AccountPage />} />
+                    <Route path="admin" element={<AdminPage />} />
+                    <Route path="*" element={<NotFoundPage />} />
+                  </Route>
+                </Route>
+              </Routes>
+            </ConfirmProvider>
+          </ToastProvider>
+        </AuthProvider>
+      </BrowserRouter>
+    </ErrorBoundary>
   );
 }

@@ -52,40 +52,25 @@ The panel itself is a Node.js program managed by `systemd`. Each Minecraft serve
 
 Log in to your VPS over SSH as root (or a user with `sudo`).
 
-### Step 1: Get the RealmPanel files onto the VPS
+### Step 1: Download and install RealmPanel
 
-Pick **one** of these:
-
-**Option A – you have the project as a folder on your computer.** Upload it with any tool you like (for example `scp` or WinSCP) to `/root/realmpanel`:
-
-```bash
-# run on your computer
-scp -r realmpanel root@YOUR_SERVER_IP:/root/realmpanel
-```
-
-**Option B – the project is in a git repository.** Clone it on the VPS:
+Run these three commands on the VPS, one at a time:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git
-git clone YOUR_REPOSITORY_URL /root/realmpanel
+sudo git clone https://github.com/Danuka-R/RealmPanel.git /root/realmpanel
+sudo REALMPANEL_REPO=https://github.com/Danuka-R/RealmPanel.git REALMPANEL_BRANCH=main bash /root/realmpanel/install.sh
 ```
 
-**Option C – the project is in a git repository and you do not want to clone it yourself.** The installer can download it for you when you pass the repository address (see Step 2).
+> **Note – `cd /root/realmpanel` says "Permission denied":** on Ubuntu the `/root` folder belongs to the `root` user and is private, so a normal login such as `ubuntu` cannot enter it. You do **not** need to `cd` into the folder. The third command runs the installer by its full path with `sudo`, and `REALMPANEL_REPO` stores the GitHub repository address so later updates know where to download from.
 
-### Step 2: Run the installer
+The installer copies the program to `/opt/realmpanel` and builds it there; the folder `/root/realmpanel` is only the starting copy. The third command is safe to run again later to update the panel.
 
-```bash
-cd /root/realmpanel
-sudo bash install.sh
-```
+**Other ways to install**
 
-If you chose Option C (let the installer download the source):
-
-```bash
-sudo REALMPANEL_REPO=https://example.com/your/realmpanel.git bash install.sh
-```
-
-You can add `REALMPANEL_BRANCH=main` if your branch is not called `main`. If you run `install.sh` directly from a folder that already contains `backend/` and `web/`, those files are used.
+- **Upload a folder from your computer:** upload the project folder to `/root/realmpanel` on the VPS (for example with `scp` or WinSCP, using your server's public IP address as the host), then run `sudo bash /root/realmpanel/install.sh` by its full path. The same `/root` permission note applies.
+- **Let the installer download the source directly (no clone first):** from any folder containing `install.sh`, run `sudo REALMPANEL_REPO=https://github.com/Danuka-R/RealmPanel.git REALMPANEL_BRANCH=main bash install.sh`.
+- Use `REALMPANEL_BRANCH=<branch>` if you want a branch other than `main`.
 
 ### What the installer does (about 3–8 minutes)
 
@@ -95,7 +80,7 @@ You can add `REALMPANEL_BRANCH=main` if your branch is not called `main`. If you
 4. Creates a dedicated system user `realmpanel` (no login shell) and lets it use Docker.
 5. Copies the program to `/opt/realmpanel`, installs dependencies, builds the backend and the web panel (a prebuilt `web/dist` is reused when present).
 6. Creates `/var/lib/realmpanel` for all of your data.
-7. Installs the small privileged helper `/opt/realmpanel/scripts/realmpanel-net.sh` and allows it through a narrow `sudo` rule (`/etc/sudoers.d/realmpanel-net`). The panel uses it for the HTTPS certificate button, the firewall button and one-click panel updates. Mistake-proofing: if you prefer no helper at all, install with `sudo REALMPANEL_SYSTEM_OPS=0 bash install.sh` – those three buttons then only save a preview/rules file and never touch the system.
+7. Installs the small privileged helper `/opt/realmpanel/scripts/realmpanel-net.sh` and allows it through a narrow `sudo` rule (`/etc/sudoers.d/realmpanel-net`). The panel uses it for the HTTPS certificate button, the firewall button and one-click panel updates. Mistake-proofing: if you prefer no helper at all, install with `sudo REALMPANEL_SYSTEM_OPS=0 bash /root/realmpanel/install.sh` – those three buttons then only save a preview/rules file and never touch the system.
 8. Installs the `systemd` service `realmpanel` and starts it.
 9. If `ufw` is installed, opens `3001/tcp`, `25565/tcp` and `25565/udp`.
 10. Waits until the panel answers on `/api/health` and prints the address to open.
@@ -110,16 +95,16 @@ At the end you will see something like:
       http://203.0.113.10:3001
 ```
 
-### Step 3: Open the port in your provider's firewall
+### Step 2: Open the port in your provider's firewall
 
 Many VPS providers (Hetzner, DigitalOcean, AWS, Oracle, ...) have their own firewall or "security group" in addition to `ufw`. Make sure these are allowed there too:
 
 - TCP `3001` – the web panel
 - TCP + UDP `25565` – the default Minecraft port (and any other port you pick for a server later)
 
-Then open `http://YOUR_SERVER_IP:3001` in your browser.
+Then open the address the installer printed at the end in your browser: your server's public IP address followed by `:3001`, for example `http://203.0.113.10:3001`.
 
-> **Tip – panel port:** if port 3001 is already used by something else, install with a different port: `sudo REALMPANEL_PORT=3005 bash install.sh` (or `sudo bash install.sh --port 3005`). Open that port in your firewall instead.
+> **Tip – panel port:** if port 3001 is already used by something else, install with a different port: `sudo REALMPANEL_PORT=3005 bash /root/realmpanel/install.sh` (or `sudo bash /root/realmpanel/install.sh --port 3005`). Open that port in your firewall instead.
 
 > **Tip – domain name and HTTPS (optional):** you can put a reverse proxy such as Caddy or Nginx in front of `http://127.0.0.1:3001`. Make sure it forwards WebSocket connections for `/api/ws/`. Afterwards set **Admin Panel → Panel settings → Public URL** to `https://panel.example.com` and open the panel through that address. This keeps the Google Drive redirect address stable.
 
@@ -484,8 +469,8 @@ You need a (free) Google Cloud project once. It takes about 5 minutes.
    - Application type: **Web application**.
    - Name: `RealmPanel`.
    - **Authorized redirect URIs → Add URI** and enter:
-     `http://YOUR_SERVER_IP:3001/api/drive/callback`
-     (use the exact address you open the panel with – if you use a domain or HTTPS, register that address instead, e.g. `https://panel.example.com/api/drive/callback`).
+     `http://203.0.113.10:3001/api/drive/callback` – replace `203.0.113.10` with your server's public IP address. In other words: type the exact address you open the panel with, followed by `/api/drive/callback`.
+     (If you use a domain or HTTPS, register that address instead, for example `https://panel.example.com/api/drive/callback`.)
    - Click **Create**. Copy the **Client ID** and the **Client secret**.
 
 ### Part B – In RealmPanel
@@ -493,7 +478,7 @@ You need a (free) Google Cloud project once. It takes about 5 minutes.
 1. Sign in as an administrator and open **Admin Panel → Panel settings**.
 2. Scroll to **Google Drive backups**.
 3. Paste the **Client ID** and the **Client secret** and click **Save**. (The secret is stored encrypted on your VPS and is never shown again after saving.)
-4. If you use a domain or want the redirect address to be fixed, set **Public URL** first – for example `http://YOUR_SERVER_IP:3001` or `https://panel.example.com`. The page shows the exact **redirect URI** you must register in Google Cloud; it must match the one in Part A.
+4. If you use a domain or want the redirect address to be fixed, set **Public URL** first – use `http://` followed by your server's public IP address and `:3001` (for example `http://203.0.113.10:3001`), or your domain such as `https://panel.example.com`. The page shows the exact **redirect URI** you must register in Google Cloud; it must match the one in Part A.
 5. Click **Connect Google Drive**, choose your Google account in the window that opens, and approve access. The page shows *Google Drive is connected as you@gmail.com*.
 
 ### Part C – For each server
@@ -511,9 +496,13 @@ To disconnect, use **Disconnect Google Drive** in **Panel settings**. The stored
 
 The app lives in the `android/` folder. It uses Expo SDK 58 (React Native) and is already configured with the package name `com.danukar.realmpanel`. You do **not** need Android Studio to build it – Expo's cloud service **EAS** builds the APK for you for free.
 
+### Download the APK
+
+Ready-made APKs are published on GitHub Releases: **<https://github.com/Danuka-R/RealmPanel/releases>**. Open the page on your phone, download the `.apk` file from the newest release and tap it to install (allow installing apps from this source the first time). If a release has no APK attached, build one yourself with the steps below.
+
 ### What the app can do
 
-- Sign in by typing the panel address (for example `http://YOUR_SERVER_IP:3001`), username and password. A **Test connection** button checks the address first. The session token is stored with encrypted secure storage (`expo-secure-store`).
+- Sign in by typing the panel address (your server's public IP address and port, with `http://` in front – for example `http://203.0.113.10:3001`), username and password. A **Test connection** button checks the address first. The session token is stored with encrypted secure storage (`expo-secure-store`).
 - **Two-factor login:** if your account has an authenticator app switched on, the app asks for the 6-digit code (or a recovery code) after your password.
 - **Role-aware buttons:** the app reads the permissions of your role from the panel and hides or disables what you may not use. For example a Viewer sees the console without a command box, a Helper sees no plugin install/remove buttons, and only roles with the matching permission see Start/Stop/Kill, backup changes or player actions. The server enforces the same permissions on every request.
 - Server list with live status, player count, CPU/RAM, TPS, and **Start / Restart / Stop / Kill** buttons when your role allows them.
@@ -563,7 +552,7 @@ The APK is written to `android/android/app/build/outputs/apk/release/`. For a Pl
 
 ### First start in the app
 
-1. Open the app. Type the panel address exactly as you open it in a browser, e.g. `http://YOUR_SERVER_IP:3001` (or `https://panel.example.com`). You can leave out `http://` – the app adds it.
+1. Open the app. Type the panel address exactly as you open it in a browser: `http://`, then your server's public IP address and `:3001` (for example `http://203.0.113.10:3001`), or your HTTPS domain such as `https://panel.example.com`. You can leave out `http://` – the app adds it.
 2. Tap **Test connection** (optional) – it should say *Connected to RealmPanel 1.0.0*.
 3. Enter your username and password and tap **Sign in**. If two-factor authentication is on for your account, a code field appears – type the 6-digit code from your authenticator app (or a recovery code) and tap **Sign in** again.
 4. Your servers appear after a second. Tap a server to open its console, stats, players, backups, add-ons and alerts (the tabs you see depend on your role).
@@ -588,16 +577,16 @@ sudo bash update.sh
 ### Or let the updater download it
 
 ```bash
-sudo REALMPANEL_REPO=https://example.com/your/realmpanel.git bash /opt/realmpanel/update.sh
+sudo REALMPANEL_REPO=https://github.com/Danuka-R/RealmPanel.git REALMPANEL_BRANCH=main bash /opt/realmpanel/update.sh
 ```
 
-`update.sh` stops the panel, copies the new files to `/opt/realmpanel`, rebuilds the backend and web panel, re-installs the privileged helper, starts the service again and waits until `/api/health` answers. Your panel port is kept (including a port you changed in the panel settings). Running `sudo bash install.sh` again from a new checkout does the same thing and additionally re-checks Docker, Node.js, the systemd unit and the firewall rules.
+This downloads the newest code from GitHub and runs the updater from the installed copy, so it works from any folder (no `cd` needed). `update.sh` stops the panel, copies the new files to `/opt/realmpanel`, rebuilds the backend and web panel, re-installs the privileged helper, starts the service again and waits until `/api/health` answers. Your panel port is kept (including a port you changed in the panel settings). Running `sudo REALMPANEL_REPO=https://github.com/Danuka-R/RealmPanel.git REALMPANEL_BRANCH=main bash /root/realmpanel/install.sh` again does the same thing and additionally re-checks Docker, Node.js, the systemd unit and the firewall rules.
 
 ### From the panel itself (one click)
 
 If the installer enabled the helper (the default) and a repository is configured (`REALMPANEL_REPO=https://…` at install time, or `--repo` with `update.sh`), open **Admin Panel → Panel update** and click **Update to v…** (the page shows the newest version it found; **Check again** re-checks). The helper saves a rollback copy and runs the same `update.sh` in the background; progress is written to `/var/log/realmpanel-update.log`. If the new version does not work, click **Roll back to previous version** to restore the previous program files (your data is never touched). Checking for a new version needs `REALMPANEL_UPDATE_URL` set to a GitHub release API URL for your repository.
 
-**Android app:** rebuild with EAS (section 11) and install the new APK over the old one.
+**Android app:** download the new APK from <https://github.com/Danuka-R/RealmPanel/releases> (or rebuild with EAS, section 11) and install it over the old one.
 
 ---
 
@@ -673,25 +662,25 @@ Look at the Console tab. The most common causes are too little memory for the ch
 
 **Players cannot connect to a Minecraft server**
 
-- Use the server's port: `YOUR_SERVER_IP:PORT` (the default port 25565 does not need to be typed).
+- Use your server's public IP address followed by a colon and the server's port, for example `203.0.113.10:25566` (the default port 25565 does not need to be typed).
 - Open the port in both places: on the VPS (`sudo ufw allow 25566/tcp && sudo ufw allow 25566/udp` for port 25566) and in your provider's firewall.
 - Make sure the server status is **Online**.
 
 **The Android app cannot reach the panel**
 
-- Type the address exactly as you open it in a browser, including the port: `http://YOUR_SERVER_IP:3001`. `localhost` on the phone means the phone itself.
+- Type the address exactly as you open it in a browser, including the port: `http://` followed by your server's public IP address and `:3001` (for example `http://203.0.113.10:3001`). `localhost` on the phone means the phone itself.
 - Try the address in the phone's browser first. If the page does not open there, the network or firewall is blocking it.
 - If the panel is behind HTTPS, use `https://...`.
 
 **Google Drive: "redirect_uri_mismatch" or the connection does not come back**
 
-- The redirect URI in Google Cloud (Credentials → your OAuth client) must be exactly the address shown in **Admin Panel → Panel settings → Google Drive backups** (for example `http://YOUR_SERVER_IP:3001/api/drive/callback`). It must match the address you open the panel with – same IP or domain, same `http`/`https`, same port, no trailing slash.
+- The redirect URI in Google Cloud (Credentials → your OAuth client) must be exactly the address shown in **Admin Panel → Panel settings → Google Drive backups** (for example `http://203.0.113.10:3001/api/drive/callback`, where `203.0.113.10` is your server's public IP address). It must match the address you open the panel with – same IP or domain, same `http`/`https`, same port, no trailing slash.
 - Set **Public URL** in the panel settings if you want it fixed.
 - In *Testing* mode, the Google account must be added under **OAuth consent screen → Test users**; connections in Testing mode expire after 7 days unless you publish the app.
 
 **The web build fails on a small VPS (out of memory)**
 
-Build the web panel on a computer that has Node.js 22 (`cd web && npm install && npm run build`), then copy the whole project folder (including `web/dist`) to the VPS and run `sudo bash install.sh` again – the installer reuses the prebuilt `web/dist`. Alternatively add swap:
+Build the web panel on a computer that has Node.js 22 (`cd web && npm install && npm run build`), then copy the whole project folder (including `web/dist`) to `/root/realmpanel` on the VPS and run `sudo bash /root/realmpanel/install.sh` again – the installer reuses the prebuilt `web/dist`. Alternatively add swap:
 
 ```bash
 sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
@@ -709,7 +698,7 @@ Any other administrator can reset it under **Admin Panel → Users**. If the onl
 
 **HTTPS or firewall buttons say "system changes are disabled" / "helper failed"**
 
-- The buttons need the installer's helper: check that `/opt/realmpanel/scripts/realmpanel-net.sh` exists, `/etc/sudoers.d/realmpanel-net` exists, and the service has `REALMPANEL_SYSTEM_OPS=1` (`systemctl show realmpanel -p Environment`). Re-running `sudo bash install.sh` from the current version repairs all three. If you deliberately installed with `REALMPANEL_SYSTEM_OPS=0`, the buttons only save preview files.
+- The buttons need the installer's helper: check that `/opt/realmpanel/scripts/realmpanel-net.sh` exists, `/etc/sudoers.d/realmpanel-net` exists, and the service has `REALMPANEL_SYSTEM_OPS=1` (`systemctl show realmpanel -p Environment`). Re-running `sudo bash /root/realmpanel/install.sh` from the current version repairs all three. If you deliberately installed with `REALMPANEL_SYSTEM_OPS=0`, the buttons only save preview files.
 - For HTTPS: the domain's DNS must already point at the VPS, and ports 80 and 443 must be open in your provider's firewall. The error text shows the last lines from Caddy, nginx or Certbot.
 - For the firewall: SSH is always the first allowed rule. If you changed your SSH port, enter the real one before applying; keep a second SSH session open while testing.
 
@@ -763,7 +752,7 @@ Environment variables:
 | `REALMPANEL_LOG_LEVEL` | `info` | Log level |
 | `REALMPANEL_SYSTEM_OPS` | off when running from source; set to `1` by `install.sh` | `1` enables the HTTPS, firewall and panel-update helper (`sudo -n /opt/realmpanel/scripts/realmpanel-net.sh`). Without it those buttons only save preview files |
 | `REALMPANEL_REPO` / `REALMPANEL_BRANCH` | empty / `main` | Git repository and branch used by one-click panel updates |
-| `REALMPANEL_UPDATE_URL` | empty | GitHub release API URL (for example `https://api.github.com/repos/you/realmpanel/releases/latest`) used by **Check for updates** |
+| `REALMPANEL_UPDATE_URL` | empty | GitHub release API URL (for the RealmPanel repository: `https://api.github.com/repos/Danuka-R/RealmPanel/releases/latest`) used by **Check for updates** |
 
 Example without Docker: `REALMPANEL_RUNTIME=fake npm run dev` (PowerShell: `$env:REALMPANEL_RUNTIME='fake'; npm run dev`).
 
@@ -788,6 +777,7 @@ npm run test:live      # optional: hits the real Mojang/PaperMC/Purpur/Fabric/Fo
 cd ../web
 npm run typecheck
 npm run lint
+npm test               # render smoke test (providers, dashboard, error boundary)
 npm run build
 
 cd ../android
@@ -855,7 +845,7 @@ realmpanel/
 │   └── src/
 │       ├── pages/        Login, setup, servers, create wizard, admin (users, roles, security,
 │       │                 updates, audit, settings), server tabs
-│       ├── components/   Layout, charts, password form, UI kit
+│       ├── components/   Layout, ErrorBoundary, charts, password form, UI kit
 │       └── styles.css    Dark slate + teal design system
 ├── android/              Expo / React Native Android app (com.danukar.realmpanel)
 │   ├── App.tsx           Navigation + providers

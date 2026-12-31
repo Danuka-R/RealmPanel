@@ -40,6 +40,9 @@ npm --prefix web run typecheck
 step "Web panel: lint"
 npm --prefix web run lint
 
+step "Web panel: tests"
+npm --prefix web test
+
 step "Web panel: build"
 npm --prefix web run build
 

@@ -1881,6 +1881,12 @@ svg {
   border: 1px solid rgba(45, 212, 191, 0.25);
 }
 
+.auth-icon-danger {
+  color: var(--red);
+  background: rgba(248, 113, 113, 0.12);
+  border-color: rgba(248, 113, 113, 0.28);
+}
+
 .auth-title {
   margin: 0 0 16px;
   text-align: center;
