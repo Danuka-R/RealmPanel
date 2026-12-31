@@ -104,9 +104,8 @@ export function UpdateTab() {
           {status.error && <Notice kind={status.updateAvailable ? 'info' : 'warning'}>{status.error}</Notice>}
           {!status.repoConfigured && (
             <Notice kind="info">
-              Automatic updates need a git repository setting. Run <code>update.sh --repo &lt;your repository URL&gt;</code> on the VPS or set{' '}
-              <code>REALMPANEL_REPO</code> (and optionally <code>REALMPANEL_BRANCH</code>) in the panel service environment. The update check uses{' '}
-              <code>REALMPANEL_UPDATE_URL</code>.
+              Automatic updates use the official RealmPanel GitHub repository by default. Set <code>REALMPANEL_REPO</code> (and optionally{' '}
+              <code>REALMPANEL_BRANCH</code>) to update from another repository; <code>REALMPANEL_UPDATE_URL</code> overrides the release check.
             </Notice>
           )}
           {!status.canApply && (

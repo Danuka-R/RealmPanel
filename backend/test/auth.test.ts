@@ -47,9 +47,13 @@ describe('authentication, first-run setup and rate limiting', () => {
     expect(stillEmpty.c).toBe(0);
   });
 
-  it('creates the first administrator exactly once and stores passwords and sessions safely', async () => {
+  it('creates the first account as Owner exactly once and stores passwords and sessions safely', async () => {
     const first = await setupAdmin(t.app);
-    expect(first.user).toMatchObject({ username: ADMIN_USERNAME, role: 'admin' });
+    expect(first.user).toMatchObject({ username: ADMIN_USERNAME, role: 'owner' });
+    const meFirst = await t.app.inject({ method: 'GET', url: '/api/auth/me', headers: authHeaders(first.token) });
+    expect(meFirst.json().user.role).toBe('owner');
+    expect(meFirst.json().user.permissions).toContain('panel.roles');
+    expect(meFirst.json().user.permissions).toContain('panel.audit');
     expect(typeof first.token).toBe('string');
     expect(first.token.length).toBeGreaterThanOrEqual(40);
 
@@ -90,7 +94,7 @@ describe('authentication, first-run setup and rate limiting', () => {
     expect(ok.statusCode).toBe(200);
     const data = ok.json();
     expect(data.token).toBeTruthy();
-    expect(data.user.role).toBe('admin');
+    expect(data.user.role).toBe('owner');
 
     const check = await t.app.inject({ method: 'GET', url: '/api/auth/check', headers: authHeaders(data.token) });
     expect(check.statusCode).toBe(200);

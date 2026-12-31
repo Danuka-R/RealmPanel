@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
 import QRCode from 'qrcode';
-import { APP_VERSION } from '../config.js';
+import { APP_VERSION, DEFAULT_UPDATE_URL } from '../config.js';
 import type { AppContext } from '../context.js';
 import { badRequest, conflict, notFound } from '../errors.js';
 import type { BlockedIpRow, UserRow } from '../types.js';
@@ -221,6 +221,77 @@ export function defaultSystemExec(command: string, args: string[]): Promise<Comm
       resolve({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? err?.message ?? '') });
     });
   });
+}
+
+// ---------------------------------------------------------------- panel update metadata
+
+export interface PanelUpdateRelease {
+  version: string;
+  tag: string;
+  changelog: string | null;
+  htmlUrl: string | null;
+  publishedAt: string | null;
+}
+
+/** Extracts a version such as "1.2.0" from release tags ("v1.2.0") and release names ("RealmPanel 1.2.0"). */
+export function extractPanelVersion(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  const match = /(?:^|[^0-9A-Za-z])v?(\d+(?:\.\d+)*(?:[-+._][0-9A-Za-z.-]+)?)/i.exec(raw);
+  return match?.[1] ?? '';
+}
+
+/** Parses a GitHub release object, a list of releases, or a list of tags into the newest version. */
+export function parsePanelUpdatePayload(data: unknown): PanelUpdateRelease | null {
+  const entries = Array.isArray(data) ? data : [data];
+  let best: PanelUpdateRelease | null = null;
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    if (obj.draft === true) continue;
+    const rawTag =
+      typeof obj.tag_name === 'string' && obj.tag_name.trim()
+        ? obj.tag_name.trim()
+        : typeof obj.name === 'string' && obj.name.trim()
+          ? obj.name.trim()
+          : '';
+    const version = extractPanelVersion(rawTag);
+    if (!version) continue;
+    const candidate: PanelUpdateRelease = {
+      version,
+      tag: rawTag,
+      changelog: typeof obj.body === 'string' ? obj.body : null,
+      htmlUrl: typeof obj.html_url === 'string' && obj.html_url ? obj.html_url : null,
+      publishedAt: typeof obj.published_at === 'string' && obj.published_at ? obj.published_at : null,
+    };
+    if (!best || compareVersions(candidate.version, best.version) > 0) best = candidate;
+  }
+  return best;
+}
+
+/** GitHub tags endpoint for a repository when the releases/latest endpoint has no release. */
+export function githubTagsEndpoint(updateUrl: string): string | null {
+  try {
+    const url = new URL(updateUrl);
+    if (url.hostname !== 'api.github.com') return null;
+    const match = /^\/repos\/([^/]+)\/([^/]+)\/releases\/latest\/?$/.exec(url.pathname);
+    if (!match) return null;
+    return `https://api.github.com/repos/${match[1]}/${match[2]}/tags?per_page=100`;
+  } catch {
+    return null;
+  }
+}
+
+function githubTagPageUrl(updateUrl: string, tag: string): string | null {
+  try {
+    const url = new URL(updateUrl);
+    if (url.hostname !== 'api.github.com') return null;
+    const match = /^\/repos\/([^/]+)\/([^/]+)\//.exec(url.pathname);
+    if (!match) return null;
+    return `https://github.com/${match[1]}/${match[2]}/releases/tag/${encodeURIComponent(tag)}`;
+  } catch {
+    return null;
+  }
 }
 
 /** Security services: 2FA, sessions, IP blocking, HTTPS/firewall helpers and panel updates. */
@@ -523,7 +594,8 @@ export class SecurityService {
     const backend = (overrides.backend ?? (this.ctx.settings.get('firewall_backend') || 'ufw')) as FirewallSpec['backend'];
     const sshPort = overrides.sshPort ?? (Number(this.ctx.settings.get('firewall_ssh_port')) || 22);
     const panelPort = overrides.panelPort ?? this.effectivePanelPort();
-    const https = overrides.https ?? this.ctx.settings.get('panel_https_enabled') === '1';
+    const savedHttps = this.ctx.settings.get('firewall_https');
+    const https = overrides.https ?? (savedHttps === null ? this.ctx.settings.get('panel_https_enabled') === '1' : savedHttps === '1');
     const rows = this.db.prepare('SELECT port FROM servers').all() as Array<{ port: number }>;
     const gamePorts = overrides.gamePorts ?? rows.flatMap((r) => [
       { port: r.port, protocol: 'tcp' as const },
@@ -562,6 +634,7 @@ export class SecurityService {
     fs.writeFileSync(`${dir}/firewall.nft`, buildNftRuleset(spec), 'utf8');
     this.ctx.settings.set('firewall_backend', spec.backend);
     this.ctx.settings.set('firewall_ssh_port', String(spec.sshPort));
+    this.ctx.settings.set('firewall_https', spec.https ? '1' : '0');
     if (!this.canExecSystem()) {
       return { ok: true, spec, applied: false, output: 'Firewall rules generated and saved, but not applied here because system changes are disabled in this environment.' };
     }
@@ -583,6 +656,7 @@ export class SecurityService {
     repoConfigured: boolean;
     error?: string;
   }> {
+    const updateUrl = (this.ctx.config.updateUrl || DEFAULT_UPDATE_URL).trim();
     const base = {
       currentVersion: APP_VERSION,
       latestVersion: null as string | null,
@@ -590,27 +664,39 @@ export class SecurityService {
       changelog: null as string | null,
       htmlUrl: null as string | null,
       publishedAt: null as string | null,
-      repoConfigured: Boolean(this.ctx.config.updateUrl),
+      repoConfigured: Boolean(this.ctx.config.repoUrl || this.ctx.settings.get('panel_update_repo')),
     };
-    if (!this.ctx.config.updateUrl) return { ...base, error: 'No update source is configured (REALMPANEL_UPDATE_URL).' };
     try {
-      const res = await this.ctx.fetchImpl(this.ctx.config.updateUrl, {
-        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'RealmPanel/1.0' },
-        signal: AbortSignal.timeout(8000),
-      });
+      const fetchMetadata = (url: string) =>
+        this.ctx.fetchImpl(url, {
+          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'RealmPanel/1.0' },
+          signal: AbortSignal.timeout(8000),
+        });
+      let sourceUrl = updateUrl;
+      let res = await fetchMetadata(sourceUrl);
+      // Repositories that only publish tags have no /releases/latest entry; fall back to the tags list.
+      if (res.status === 404) {
+        const tagsUrl = githubTagsEndpoint(updateUrl);
+        if (tagsUrl) {
+          const tagsRes = await fetchMetadata(tagsUrl);
+          if (tagsRes.ok) {
+            sourceUrl = tagsUrl;
+            res = tagsRes;
+          }
+        }
+      }
       if (!res.ok) return { ...base, error: `Update server returned HTTP ${res.status}` };
-      const data = (await res.json()) as { tag_name?: string; name?: string; body?: string; html_url?: string; published_at?: string };
-      const latest = String(data.tag_name ?? data.name ?? '').replace(/^v/i, '').trim();
-      if (!latest) return { ...base, error: 'The update server did not return a version number.' };
+      const parsed = parsePanelUpdatePayload(await res.json());
+      if (!parsed) return { ...base, error: 'The update server did not return a version number.' };
       this.ctx.settings.set('panel_update_last_check', nowIso(this.ctx.now()));
-      this.ctx.settings.set('panel_update_latest', latest);
+      this.ctx.settings.set('panel_update_latest', parsed.version);
       return {
         ...base,
-        latestVersion: latest,
-        updateAvailable: compareVersions(latest, APP_VERSION) > 0,
-        changelog: data.body ?? null,
-        htmlUrl: data.html_url ?? null,
-        publishedAt: data.published_at ?? null,
+        latestVersion: parsed.version,
+        updateAvailable: compareVersions(parsed.version, APP_VERSION) > 0,
+        changelog: parsed.changelog,
+        htmlUrl: parsed.htmlUrl ?? githubTagPageUrl(sourceUrl, parsed.tag),
+        publishedAt: parsed.publishedAt,
       };
     } catch (err) {
       return { ...base, error: `Could not check for updates: ${(err as Error).message}` };

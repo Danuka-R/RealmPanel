@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import {
+  ADMIN_PASSWORD,
   USER_PASSWORD,
   authHeaders,
   createServer,
@@ -83,8 +84,14 @@ describe('roles & permissions: backend enforcement on every route', () => {
 
   beforeAll(async () => {
     t = await createTestApp();
-    adminToken = (await setupAdmin(t.app)).token;
-    adminId = (t.app.ctx.db.prepare("SELECT id FROM users WHERE username = 'admin'").get() as { id: string }).id;
+    const setup = await setupAdmin(t.app, 'owneruser', ADMIN_PASSWORD);
+    ownerId = setup.user.id;
+    ownerToken = setup.token;
+    // The first-run account is now Owner. Create a separate Admin account to test Admin limits.
+    const adminCreated = await req('POST', '/api/users', ownerToken, { username: 'admin', password: ADMIN_PASSWORD, role: 'admin' });
+    expect(adminCreated.statusCode, adminCreated.body).toBe(201);
+    adminId = adminCreated.json().user.id as string;
+    adminToken = await login(t.app, 'admin', ADMIN_PASSWORD);
 
     // Custom role that explicitly grants plugin install/remove and server deletion.
     const roleRes = await req('POST', '/api/roles', adminToken, {
@@ -129,10 +136,6 @@ describe('roles & permissions: backend enforcement on every route', () => {
     customId = custom.id;
     customToken = custom.token;
 
-    // Owner accounts can only be created by another Owner, so seed the first one directly.
-    const owner = await t.app.ctx.auth.createUser('owneruser', USER_PASSWORD, 'owner');
-    ownerId = owner.id;
-    ownerToken = await login(t.app, 'owneruser', USER_PASSWORD);
     expect(t.app.ctx.auth.getUser(modId)?.role).toBe('moderator');
 
     sAdmin = (await createServer(t.app, adminToken, { name: 'Admin Paper' })).id as string;
@@ -205,6 +208,69 @@ describe('roles & permissions: backend enforcement on every route', () => {
     expect(catalog.json().groups.panel.length).toBeGreaterThan(0);
     expect(catalog.json().groups.server.some((p: { key: string }) => p.key === 'server.addons.install')).toBe(true);
     expect(Object.keys(catalog.json().labels)).toContain('server.addons.install');
+  });
+
+  it('returns the full permission labels in the /api/roles catalog so the Roles page can render', async () => {
+    const res = await req('GET', '/api/roles', adminToken);
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      roles: Array<{ key: string; builtin: boolean; permissions: string[]; panelAdmin: boolean }>;
+      catalog: { allPermissions: string[]; labels: Record<string, string>; groups: { panel: Array<{ key: string; label: string }>; server: Array<{ key: string; label: string }> } };
+    };
+
+    expect(body.catalog.labels).toBeTruthy();
+    expect(body.catalog.labels['panel.audit']).toBe('View and export the audit log');
+    for (const key of body.catalog.allPermissions) {
+      expect(body.catalog.labels[key], `missing catalog label for ${key}`).toBeTruthy();
+    }
+    // Labels agree with the permission groups returned to the UI.
+    for (const group of [...body.catalog.groups.panel, ...body.catalog.groups.server]) {
+      expect(body.catalog.labels[group.key]).toBe(group.label);
+    }
+
+    const byKey = new Map(body.roles.map((role) => [role.key, role]));
+    for (const key of ['owner', 'admin', 'moderator', 'helper', 'viewer']) {
+      expect(byKey.has(key), `missing built-in role ${key}`).toBe(true);
+    }
+
+    const owner = byKey.get('owner')!;
+    const admin = byKey.get('admin')!;
+    const moderator = byKey.get('moderator')!;
+    const helper = byKey.get('helper')!;
+    const viewer = byKey.get('viewer')!;
+    expect(owner.permissions).toEqual(body.catalog.allPermissions);
+    expect(admin.permissions).toEqual(body.catalog.allPermissions);
+    expect(owner).toMatchObject({ builtin: true, panelAdmin: true });
+    expect(admin).toMatchObject({ builtin: true, panelAdmin: true });
+
+    // Plugin install/remove/update is granted to Owner/Admin by default, not to the limited built-in roles.
+    for (const key of ['owner', 'admin']) {
+      expect(byKey.get(key)!.permissions).toContain('server.addons.install');
+      expect(byKey.get(key)!.permissions).toContain('server.addons.remove');
+      expect(byKey.get(key)!.permissions).toContain('server.addons.update');
+    }
+    for (const role of [moderator, helper, viewer]) {
+      expect(role.builtin).toBe(true);
+      expect(role.panelAdmin).toBe(false);
+      expect(role.permissions).not.toContain('server.addons.install');
+      expect(role.permissions).not.toContain('server.addons.remove');
+      expect(role.permissions).not.toContain('server.addons.update');
+    }
+    expect(moderator.permissions).toContain('server.addons.toggle');
+    expect(helper.permissions).not.toContain('server.addons.toggle');
+    expect(viewer.permissions).toEqual(['server.view', 'server.files.read', 'server.addons.view']);
+
+    const custom = byKey.get(customRoleKey);
+    expect(custom, 'missing custom role in /api/roles').toBeTruthy();
+    expect(custom!.builtin).toBe(false);
+    expect(custom!.permissions).toEqual([
+      'server.view',
+      'server.addons.view',
+      'server.addons.install',
+      'server.addons.remove',
+      'server.addons.toggle',
+      'server.delete',
+    ]);
   });
 
   it('restricts panel administration endpoints to roles with panel permissions (Owner/Admin)', async () => {

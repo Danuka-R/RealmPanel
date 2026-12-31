@@ -340,6 +340,30 @@ function runMigrations(db: DB): void {
   db.exec('UPDATE addons SET updated_at = installed_at WHERE updated_at IS NULL');
 }
 
+export interface PromotedOwner {
+  id: string;
+  username: string;
+  created_at: string;
+}
+
+/**
+ * Safe startup migration for databases created before setup assigned the Owner role.
+ * If an Owner already exists this does nothing. Otherwise the earliest-created Admin is
+ * promoted to Owner. Never demotes anyone, never creates users and is idempotent.
+ */
+export function promoteEarliestAdminToOwner(db: DB): PromotedOwner | null {
+  return db.transaction((): PromotedOwner | null => {
+    const owner = db.prepare("SELECT id FROM users WHERE role = 'owner' LIMIT 1").get();
+    if (owner) return null;
+    const admin = db
+      .prepare("SELECT id, username, created_at FROM users WHERE role = 'admin' ORDER BY created_at ASC, rowid ASC LIMIT 1")
+      .get() as PromotedOwner | undefined;
+    if (!admin) return null;
+    const result = db.prepare("UPDATE users SET role = 'owner' WHERE id = ? AND role = 'admin'").run(admin.id);
+    return result.changes === 1 ? admin : null;
+  })();
+}
+
 export function openDatabase(file: string): DB {
   if (file !== ':memory:') {
     fs.mkdirSync(path.dirname(file), { recursive: true });

@@ -48,13 +48,13 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     const body = parseBody(setupSchema, req.body);
     let user;
     try {
-      user = await ctx.auth.createUser(body.username, body.password, 'admin');
+      user = await ctx.auth.createUser(body.username, body.password, 'owner');
     } catch (err) {
       if (err instanceof HttpError && err.code === 'USERNAME_TAKEN') throw err;
       throw err;
     }
     const token = ctx.auth.createSession(user.id, { ip: clientIp(req), userAgent: String(req.headers['user-agent'] ?? '') });
-    ctx.audit.log({ user, action: 'setup.complete', details: 'Created the administrator account', ip: clientIp(req) });
+    ctx.audit.log({ user, action: 'setup.complete', details: 'Created the Owner account', ip: clientIp(req) });
     reply.code(201);
     return { token, user: withPermissions(user) };
   });

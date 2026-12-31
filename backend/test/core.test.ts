@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { DEFAULT_REPO_URL, DEFAULT_UPDATE_URL, loadConfig } from '../src/config.js';
 import { JAVA_MAJORS, isSupportedJava, javaImageFor, javaMajorFor, parseMcVersion, usesModernForgeLaunch } from '../src/minecraft/java.js';
 import {
   applyPropertyUpdates,
@@ -310,6 +311,25 @@ describe('core helpers: Java mapping, version parsing, properties, scheduling an
   });
 
   describe('utilities', () => {
+    it('defaults panel updates to the official GitHub repository and still allows environment overrides', () => {
+      const defaults = loadConfig({ REALMPANEL_DATA_DIR: 'data' });
+      expect(defaults.updateUrl).toBe(DEFAULT_UPDATE_URL);
+      expect(defaults.updateUrl).toBe('https://api.github.com/repos/Danuka-R/RealmPanel/releases/latest');
+      expect(defaults.repoUrl).toBe(DEFAULT_REPO_URL);
+      expect(defaults.repoUrl).toBe('https://github.com/Danuka-R/RealmPanel.git');
+      expect(defaults.repoBranch).toBe('main');
+
+      const custom = loadConfig({
+        REALMPANEL_DATA_DIR: 'data',
+        REALMPANEL_UPDATE_URL: 'https://api.github.com/repos/example/realmpanel/releases/latest',
+        REALMPANEL_REPO: 'https://github.com/example/realmpanel.git',
+        REALMPANEL_BRANCH: 'stable',
+      });
+      expect(custom.updateUrl).toBe('https://api.github.com/repos/example/realmpanel/releases/latest');
+      expect(custom.repoUrl).toBe('https://github.com/example/realmpanel.git');
+      expect(custom.repoBranch).toBe('stable');
+    });
+
     it('compares versions numerically and sorts pre-releases before releases', () => {
       expect(compareVersions('1.21.11', '1.21.9')).toBeGreaterThan(0);
       expect(compareVersions('1.21.9', '1.21.11')).toBeLessThan(0);

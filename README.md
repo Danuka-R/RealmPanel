@@ -443,10 +443,9 @@ If applying fails, the panel shows the last lines of the helper's output (common
 
 ### Updating the panel with one click
 
-- **Admin Panel → Panel update** checks an update source (a GitHub release URL) when `REALMPANEL_UPDATE_URL` is configured on the service. It shows your version, the newest version and the release notes.
-- **Update to v…** asks the helper to run `update.sh` in the background: it downloads the new version from the configured repository (`REALMPANEL_REPO` / `REALMPANEL_BRANCH`, or the `--repo` you installed with), rebuilds, restarts the panel, and writes progress to `/var/log/realmpanel-update.log`. Before changing anything it saves a rollback copy of the program (not your data) in `/var/lib/realmpanel/.rollback/`. **Check again** re-checks the release source.
+- **Admin Panel → Panel update** checks `https://github.com/Danuka-R/RealmPanel` for updates by default (GitHub releases, with a fallback to the repository tags), so no environment variable is needed. It shows your installed version, the latest version and the release notes. Advanced users can override the check with `REALMPANEL_UPDATE_URL`.
+- **Update to v…** asks the helper to run `update.sh` in the background: it downloads the new version from the configured repository (the official GitHub repository by default, or `REALMPANEL_REPO` / `REALMPANEL_BRANCH` if set), rebuilds, restarts the panel, and writes progress to `/var/log/realmpanel-update.log`. Before changing anything it saves a rollback copy of the program (not your data) in `/var/lib/realmpanel/.rollback/`. If the update fails, the helper restores that copy automatically. **Check again** re-checks the release source.
 - **Roll back to previous version** restores that copy and restarts the panel. Your database, servers, worlds and backups in `/var/lib/realmpanel` are never touched by update or rollback.
-- Without a configured repository the update button stays disabled and the page explains that no source is set, instead of doing nothing silently.
 
 ---
 
@@ -584,7 +583,7 @@ This downloads the newest code from GitHub and runs the updater from the install
 
 ### From the panel itself (one click)
 
-If the installer enabled the helper (the default) and a repository is configured (`REALMPANEL_REPO=https://…` at install time, or `--repo` with `update.sh`), open **Admin Panel → Panel update** and click **Update to v…** (the page shows the newest version it found; **Check again** re-checks). The helper saves a rollback copy and runs the same `update.sh` in the background; progress is written to `/var/log/realmpanel-update.log`. If the new version does not work, click **Roll back to previous version** to restore the previous program files (your data is never touched). Checking for a new version needs `REALMPANEL_UPDATE_URL` set to a GitHub release API URL for your repository.
+If the installer enabled the helper (the default), open **Admin Panel → Panel update** and click **Update to v…** (the page shows the newest version it found; **Check again** re-checks). Updates use the official GitHub repository by default, with no extra environment variables; `REALMPANEL_REPO` / `REALMPANEL_BRANCH` and `REALMPANEL_UPDATE_URL` can still override the source. The helper saves a rollback copy and runs the same `update.sh` in the background; progress is written to `/var/log/realmpanel-update.log`. If the update fails, the previous program files are restored automatically; you can also click **Roll back to previous version** (your data is never touched).
 
 **Android app:** download the new APK from <https://github.com/Danuka-R/RealmPanel/releases> (or rebuild with EAS, section 11) and install it over the old one.
 
@@ -704,7 +703,7 @@ Any other administrator can reset it under **Admin Panel → Users**. If the onl
 
 **One-click panel update fails**
 
-Read `/var/log/realmpanel-update.log` (`sudo tail -n 80 /var/log/realmpanel-update.log`). The update needs a repository URL (`REALMPANEL_REPO` or `--repo`), `git`, and internet access. If the new version starts but misbehaves, use **Roll back to previous version** in **Admin Panel → Panel update**, or run the upload steps in section 12 by hand.
+Read `/var/log/realmpanel-update.log` (`sudo tail -n 80 /var/log/realmpanel-update.log`). The update needs `git` and internet access; it uses the official GitHub repository by default (`REALMPANEL_REPO` or `--repo` overrides it). If the new version starts but misbehaves, use **Roll back to previous version** in **Admin Panel → Panel update**, or run the upload steps in section 12 by hand.
 
 **A button is missing in the web panel or Android app**
 
@@ -751,8 +750,8 @@ Environment variables:
 | `REALMPANEL_SESSION_DAYS` | `30` | How many days a sign-in stays valid |
 | `REALMPANEL_LOG_LEVEL` | `info` | Log level |
 | `REALMPANEL_SYSTEM_OPS` | off when running from source; set to `1` by `install.sh` | `1` enables the HTTPS, firewall and panel-update helper (`sudo -n /opt/realmpanel/scripts/realmpanel-net.sh`). Without it those buttons only save preview files |
-| `REALMPANEL_REPO` / `REALMPANEL_BRANCH` | empty / `main` | Git repository and branch used by one-click panel updates |
-| `REALMPANEL_UPDATE_URL` | empty | GitHub release API URL (for the RealmPanel repository: `https://api.github.com/repos/Danuka-R/RealmPanel/releases/latest`) used by **Check for updates** |
+| `REALMPANEL_REPO` / `REALMPANEL_BRANCH` | `https://github.com/Danuka-R/RealmPanel.git` / `main` | Git repository and branch used by one-click panel updates; override to update from your own fork |
+| `REALMPANEL_UPDATE_URL` | `https://api.github.com/repos/Danuka-R/RealmPanel/releases/latest` | GitHub release API URL used by **Check for updates**; override for a custom repository |
 
 Example without Docker: `REALMPANEL_RUNTIME=fake npm run dev` (PowerShell: `$env:REALMPANEL_RUNTIME='fake'; npm run dev`).
 

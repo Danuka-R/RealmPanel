@@ -2,6 +2,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 
 export const APP_VERSION = '1.0.0';
+export const DEFAULT_REPO_URL = 'https://github.com/Danuka-R/RealmPanel.git';
+export const DEFAULT_UPDATE_URL = 'https://api.github.com/repos/Danuka-R/RealmPanel/releases/latest';
 
 export interface AppConfig {
   dataDir: string;
@@ -21,9 +23,9 @@ export interface AppConfig {
   maxUploadBytes: number;
   loginMaxAttempts: number;
   loginWindowMs: number;
-  /** GitHub-releases-style JSON endpoint used for "check for panel updates". Empty disables the check. */
+  /** GitHub-releases-style JSON endpoint used for "check for panel updates". Defaults to the official RealmPanel repository. */
   updateUrl: string;
-  /** Git repository used by the panel update helper (update.sh --repo). */
+  /** Git repository used by the panel update helper (update.sh --repo). Defaults to the official RealmPanel repository. */
   repoUrl: string;
   repoBranch: string;
   /** True when the panel runs from the installed systemd service and may call the root helper script. */
@@ -58,8 +60,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxUploadBytes: Number(env.REALMPANEL_MAX_UPLOAD_MB || 1024) * 1024 * 1024,
     loginMaxAttempts: Number(env.REALMPANEL_LOGIN_MAX_ATTEMPTS || 10),
     loginWindowMs: Number(env.REALMPANEL_LOGIN_WINDOW_MS || 15 * 60 * 1000),
-    updateUrl: (env.REALMPANEL_UPDATE_URL || '').trim(),
-    repoUrl: (env.REALMPANEL_REPO || '').trim(),
+    updateUrl: (env.REALMPANEL_UPDATE_URL || '').trim() || DEFAULT_UPDATE_URL,
+    repoUrl: (env.REALMPANEL_REPO || '').trim() || DEFAULT_REPO_URL,
     repoBranch: (env.REALMPANEL_BRANCH || 'main').trim() || 'main',
     systemOps: env.REALMPANEL_SYSTEM_OPS === '1',
   };

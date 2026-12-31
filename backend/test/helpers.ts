@@ -42,6 +42,8 @@ export interface UpstreamMock {
     discordFail: boolean;
     /** Simulated GitHub "latest release" response for panel update checks. */
     githubRelease: { tag_name: string; name: string; body: string; html_url: string; published_at: string } | null;
+    /** Simulated GitHub tags list, used when a repository has no releases. */
+    githubTags: Array<{ name: string }> | null;
   };
   jarBytes: Buffer;
 }
@@ -328,6 +330,7 @@ export function createUpstreamMock(): UpstreamMock {
     discordCalls: [],
     discordFail: false,
     githubRelease: null,
+    githubTags: null,
   };
   // A few well-known players so whitelist/op/ban tests resolve the same UUID "from Mojang".
   state.mojangProfiles.set('notch', { id: '069a79f444e94726a5befca90e38aaf5', name: 'Notch' });
@@ -626,6 +629,11 @@ export function createUpstreamMock(): UpstreamMock {
     if (host === 'api.github.com' && pathname.endsWith('/releases/latest')) {
       if (!state.githubRelease) return jsonResponse({ message: 'Not Found' }, 404);
       return jsonResponse(state.githubRelease);
+    }
+
+    if (host === 'api.github.com' && pathname.endsWith('/tags')) {
+      if (!state.githubTags) return jsonResponse({ message: 'Not Found' }, 404);
+      return jsonResponse(state.githubTags);
     }
 
     return jsonResponse({ error: `Unmocked URL: ${url}` }, 404);

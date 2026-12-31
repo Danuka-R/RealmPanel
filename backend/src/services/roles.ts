@@ -6,6 +6,7 @@ import {
   BUILTIN_ROLES,
   CUSTOM_ROLE_PREFIX,
   PERMISSION_GROUPS,
+  PERMISSION_LABELS,
   builtinRole,
   isBuiltinRole,
   isCustomRoleKey,
@@ -136,7 +137,7 @@ export class RoleService {
   }
 
   catalog() {
-    return { groups: PERMISSION_GROUPS, roles: BUILTIN_ROLES, allPermissions: ALL_PERMISSIONS };
+    return { groups: PERMISSION_GROUPS, roles: BUILTIN_ROLES, allPermissions: ALL_PERMISSIONS, labels: PERMISSION_LABELS };
   }
 
   create(input: { name: string; description?: string | null; permissions: string[] }): RoleView {

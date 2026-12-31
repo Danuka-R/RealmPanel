@@ -504,23 +504,104 @@ describe('panel security: HTTPS, firewall, panel updates and webhook (system ope
     expect(off.app.ctx.audit.list({ limit: 50 }).entries.some((e) => e.action === 'security.firewall_apply')).toBe(true);
   });
 
-  it('reports panel update checks and apply/rollback as unavailable in the disabled environment', async () => {
-    const noSource = await offReq('GET', '/api/security/update');
-    expect(noSource.statusCode).toBe(200);
-    expect(noSource.json()).toMatchObject({
+  it('adds 80/tcp and 443/tcp rules while the HTTP/HTTPS toggle is on and removes them when it is off', async () => {
+    const ports = (rules: Array<{ port: number; protocol: string }>) => rules.map((r) => `${r.port}/${r.protocol}`);
+    const preview = async (https: boolean) =>
+      (await offReq('POST', '/api/security/firewall/preview', { backend: 'ufw', sshPort: 22, panelPort: 3001, https })).json();
+
+    const offRules = await preview(false);
+    expect(ports(offRules.rules)).toEqual(['22/tcp', '3001/tcp', '24454/udp']);
+    expect(offRules.ufw.map((cmd: string[]) => cmd[2])).not.toContain('80/tcp');
+    expect(offRules.ufw.map((cmd: string[]) => cmd[2])).not.toContain('443/tcp');
+
+    const onRules = await preview(true);
+    expect(ports(onRules.rules)).toEqual(['22/tcp', '80/tcp', '443/tcp', '24454/udp']);
+    expect(onRules.ufw).toContainEqual(['ufw', 'allow', '80/tcp', 'comment', "HTTP (Let's Encrypt certificate check + redirect)"]);
+    expect(onRules.ufw).toContainEqual(['ufw', 'allow', '443/tcp', 'comment', 'HTTPS (panel through reverse proxy)']);
+
+    // Applying with the toggle on writes the ufw commands and remembers the choice for the next preview.
+    const appliedOn = await offReq('POST', '/api/security/firewall/apply', { backend: 'ufw', sshPort: 22, panelPort: 3001, https: true });
+    expect(appliedOn.statusCode, appliedOn.body).toBe(200);
+    expect(appliedOn.json().spec.https).toBe(true);
+    const ufwOn = fs.readFileSync(path.join(off.dir, 'proxy', 'firewall.ufw'), 'utf8');
+    expect(ufwOn).toContain('ufw allow 80/tcp');
+    expect(ufwOn).toContain('ufw allow 443/tcp');
+    const savedOn = (await offReq('GET', '/api/security/firewall')).json();
+    expect(savedOn.spec.https).toBe(true);
+    expect(ports(savedOn.rules)).toEqual(expect.arrayContaining(['80/tcp', '443/tcp']));
+
+    // Turning the toggle off again removes both rules from the preview, saved spec and ufw file.
+    const appliedOff = await offReq('POST', '/api/security/firewall/apply', { backend: 'ufw', sshPort: 22, panelPort: 3001, https: false });
+    expect(appliedOff.statusCode, appliedOff.body).toBe(200);
+    expect(appliedOff.json().spec.https).toBe(false);
+    const ufwOff = fs.readFileSync(path.join(off.dir, 'proxy', 'firewall.ufw'), 'utf8');
+    expect(ufwOff).not.toContain('ufw allow 80/tcp');
+    expect(ufwOff).not.toContain('ufw allow 443/tcp');
+    const savedOff = (await offReq('GET', '/api/security/firewall')).json();
+    expect(savedOff.spec.https).toBe(false);
+    expect(ports(savedOff.rules)).not.toContain('80/tcp');
+    expect(ports(savedOff.rules)).not.toContain('443/tcp');
+  });
+
+  it('uses the official GitHub repository and compares versions correctly by default', async () => {
+    off.upstream.state.githubRelease = {
+      tag_name: 'v1.2.0',
+      name: 'RealmPanel 1.2.0',
+      body: 'Release notes',
+      html_url: 'https://github.com/Danuka-R/RealmPanel/releases/tag/v1.2.0',
+      published_at: '2026-12-20T12:00:00Z',
+    };
+    const check = await offReq('GET', '/api/security/update');
+    expect(check.statusCode).toBe(200);
+    expect(check.json()).toMatchObject({
       currentVersion: '1.0.0',
-      latestVersion: null,
-      updateAvailable: false,
-      repoConfigured: false,
+      latestVersion: '1.2.0',
+      updateAvailable: true,
+      repoConfigured: true,
       canApply: false,
-      lastCheck: null,
-      error: 'No update source is configured (REALMPANEL_UPDATE_URL).',
+      changelog: 'Release notes',
+      htmlUrl: 'https://github.com/Danuka-R/RealmPanel/releases/tag/v1.2.0',
+      publishedAt: '2026-12-20T12:00:00Z',
     });
-    const applyNoRepo = await offReq('POST', '/api/security/update/apply', { action: 'update' });
-    expect(applyNoRepo.statusCode).toBe(409);
-    expect(applyNoRepo.json().code).toBe('NO_UPDATE_SOURCE');
-    // With a repository configured but system operations disabled, nothing is executed.
-    off.app.ctx.settings.set('panel_update_repo', 'https://github.com/example/realmpanel.git');
+    expect(check.json().error).toBeUndefined();
+    expect(off.upstream.calls).toContain('https://api.github.com/repos/Danuka-R/RealmPanel/releases/latest');
+    // Numeric comparison: newer patch/minor/major versions are updates, equal and older tags are not.
+    for (const [tag, available] of [
+      ['1.0.1', true],
+      ['v1.10.0', true],
+      ['v1.0.0', false],
+      ['v0.9.9', false],
+      ['v1.0.0-rc1', false],
+    ] as Array<[string, boolean]>) {
+      off.upstream.state.githubRelease.tag_name = tag;
+      const res = (await offReq('GET', '/api/security/update')).json();
+      expect(res.latestVersion, tag).toBe(tag.replace(/^v/i, ''));
+      expect(res.updateAvailable, tag).toBe(available);
+    }
+    // A release name can carry the version too.
+    off.upstream.state.githubRelease = {
+      tag_name: '',
+      name: 'RealmPanel 1.4.0',
+      body: '',
+      html_url: '',
+      published_at: '',
+    };
+    expect((await offReq('GET', '/api/security/update')).json()).toMatchObject({ latestVersion: '1.4.0', updateAvailable: true });
+    // Repositories with tags only fall back to the GitHub tags endpoint.
+    off.upstream.state.githubRelease = null;
+    off.upstream.state.githubTags = [{ name: 'v1.9.9' }, { name: 'v1.10.0' }, { name: 'v1.2.0' }];
+    const tags = await offReq('GET', '/api/security/update');
+    expect(tags.json()).toMatchObject({
+      latestVersion: '1.10.0',
+      updateAvailable: true,
+      htmlUrl: 'https://github.com/Danuka-R/RealmPanel/releases/tag/v1.10.0',
+    });
+    expect(off.upstream.calls).toContain('https://api.github.com/repos/Danuka-R/RealmPanel/tags?per_page=100');
+    off.upstream.state.githubTags = null;
+  });
+
+  it('reports panel update apply and rollback as unavailable in the disabled environment', async () => {
+    // The default repository is configured even without REALMPANEL_REPO, but nothing is executed here.
     const update = await offReq('POST', '/api/security/update/apply', { action: 'update' });
     expect(update.statusCode, update.body).toBe(200);
     expect(update.json()).toMatchObject({ ok: true, started: false });
@@ -528,7 +609,6 @@ describe('panel security: HTTPS, firewall, panel updates and webhook (system ope
     const rollback = await offReq('POST', '/api/security/update/apply', { action: 'rollback' });
     expect(rollback.statusCode).toBe(200);
     expect(rollback.json()).toMatchObject({ ok: true, started: false });
-    off.app.ctx.settings.delete('panel_update_repo');
     expect((await offReq('POST', '/api/security/update/apply', { action: 'restore' })).statusCode).toBe(400);
   });
 
@@ -658,6 +738,8 @@ describe('panel security: HTTPS, firewall, panel updates and webhook (system ope
     expect(check.json().error).toBeUndefined();
     expect(on.app.ctx.settings.get('panel_update_latest')).toBe('1.2.0');
     expect(on.upstream.calls).toContain('https://api.github.com/repos/example/realmpanel/releases/latest');
+    expect(on.config.updateUrl).toBe('https://api.github.com/repos/example/realmpanel/releases/latest');
+    expect(on.config.repoUrl).toBe('https://github.com/example/realmpanel.git');
 
     // Current version (or older) is not an update; a tag without "v" is normalised.
     on.upstream.state.githubRelease.tag_name = '1.0.1';
@@ -1069,8 +1151,8 @@ describe('two-factor authentication and session management', () => {
     // Give admin2 a pending enrolment (not yet enabled) and let the Owner clear it.
     await req('POST', '/api/auth/2fa/setup', undefined, admin2Token);
     expect((await req('GET', '/api/auth/2fa/status', undefined, admin2Token)).json().pending).toBe(true);
-    expect((await req('POST', `/api/users/${owner.id}/2fa/reset`, undefined, adminToken)).json().code).toBe('OWNER_ONLY');
-    // The setup account has the legacy 'admin' role, which is not an Owner.
+    // The first-run setup account is Owner, so it can reset another Owner's 2FA.
+    expect((await req('POST', `/api/users/${owner.id}/2fa/reset`, undefined, adminToken)).statusCode).toBe(200);
     expect((await req('POST', `/api/users/${admin2.id}/2fa/reset`, undefined, ownerToken)).statusCode).toBe(200);
     expect((await req('GET', '/api/auth/2fa/status', undefined, admin2Token)).json()).toEqual({ enabled: false, pending: false, recoveryCodesLeft: 0 });
     const actions = t.app.ctx.audit.list({ action: 'auth.2fa_', limit: 100 }).entries.map((e) => e.action);

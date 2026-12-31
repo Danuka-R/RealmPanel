@@ -376,16 +376,19 @@ cmd_do_update() {
   # Keep a rollback copy of the installed program (the data folder is never part of it).
   mkdir -p "$(dirname "$SNAPSHOT_DIR")"
   rm -rf "${SNAPSHOT_DIR}.tmp"
-  if rsync -a --delete "${APP_DIR}/" "${SNAPSHOT_DIR}.tmp/"; then
-    rm -rf "$SNAPSHOT_DIR"
-    mv "${SNAPSHOT_DIR}.tmp" "$SNAPSHOT_DIR"
-    log "Saved a rollback copy of the current installation"
-  else
+  if ! rsync -a --delete "${APP_DIR}/" "${SNAPSHOT_DIR}.tmp/"; then
     rm -rf "${SNAPSHOT_DIR}.tmp"
-    log "WARNING: could not save a rollback copy (the update continues without one)"
+    die "could not save a rollback copy; the update was cancelled so the panel stays safe"
   fi
+  rm -rf "$SNAPSHOT_DIR"
+  mv "${SNAPSHOT_DIR}.tmp" "$SNAPSHOT_DIR"
+  log "Saved a rollback copy of the current installation"
 
-  REALMPANEL_SYSTEM_OPS=1 bash "${APP_DIR}/update.sh" --repo "$repo" --branch "$branch"
+  if ! REALMPANEL_SYSTEM_OPS=1 bash "${APP_DIR}/update.sh" --repo "$repo" --branch "$branch"; then
+    log "ERROR: update failed; restoring the previous installation automatically"
+    cmd_do_rollback
+    die "panel update failed and was rolled back automatically (see $LOG_FILE)"
+  fi
   log "=== $(date -u +%FT%TZ) update finished ==="
 }
 

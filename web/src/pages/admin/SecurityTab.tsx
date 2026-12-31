@@ -481,11 +481,11 @@ function FirewallCard() {
     https,
   });
 
-  const makePreview = async () => {
+  const makePreview = async (overrides: Partial<{ https: boolean }> = {}) => {
     setPreviewing(true);
     setError(null);
     try {
-      const r = await api.post<FirewallPreview>('/api/security/firewall/preview', bodyOf());
+      const r = await api.post<FirewallPreview>('/api/security/firewall/preview', { ...bodyOf(), ...overrides });
       setPreview(r);
       setApplyResult(null);
     } catch (err) {
@@ -572,7 +572,15 @@ function FirewallCard() {
           </Field>
         </div>
         <div className="row wrap">
-          <Toggle checked={https} onChange={(v) => { setHttps(v); setPreview(null); }} label="Allow HTTPS ports 80 and 443" />
+          <Toggle
+            checked={https}
+            onChange={(v) => {
+              setHttps(v);
+              setPreview(null);
+              void makePreview({ https: v });
+            }}
+            label="Allow HTTPS ports 80 and 443"
+          />
           <span>Also allow HTTP/HTTPS (ports 80 and 443) for the reverse proxy</span>
         </div>
 

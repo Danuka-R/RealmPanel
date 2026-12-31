@@ -1,6 +1,6 @@
 import type { FastifyBaseLogger } from 'fastify';
 import type { AppConfig } from './config.js';
-import { openDatabase, SettingsStore, type DB } from './db.js';
+import { openDatabase, promoteEarliestAdminToOwner, SettingsStore, type DB } from './db.js';
 import { loadOrCreateKey, SecretBox } from './crypto.js';
 import { DockerRuntime } from './runtime/docker.js';
 import { FakeRuntime } from './runtime/fake.js';
@@ -92,6 +92,18 @@ export function createContext(opts: ContextOptions): AppContext {
   } as unknown as AppContext;
 
   ctx.audit = new AuditService(ctx);
+  const promotedOwner = promoteEarliestAdminToOwner(db);
+  if (promotedOwner) {
+    ctx.log?.info(
+      { userId: promotedOwner.id, username: promotedOwner.username },
+      'No Owner account existed; promoted the earliest Admin account to Owner during startup migration',
+    );
+    ctx.audit.log({
+      user: promotedOwner,
+      action: 'user.migrate_owner',
+      details: `Promoted earliest Admin account "${promotedOwner.username}" to Owner during startup migration (no Owner account existed)`,
+    });
+  }
   ctx.auth = new AuthService(ctx);
   ctx.roles = new RoleService(ctx);
   ctx.alerts = new AlertService(ctx);
