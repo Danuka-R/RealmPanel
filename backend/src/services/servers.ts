@@ -98,6 +98,40 @@ export function parsePerformanceLine(line: string): { tps: number | null; mspt: 
   return { tps, mspt };
 }
 
+/** Matches Paper's tick-times header line and returns the window labels it lists (e.g. 5s, 10s, 1m). */
+export function parseTickTimesHeader(line: string): { labels: string[] } | null {
+  const clean = cleanLogLine(line);
+  const m = /Server tick times \(avg\/min\/max\) from last\s*([^:]+):/i.exec(clean);
+  if (!m) return null;
+  const labels = m[1]!
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return { labels };
+}
+
+/** Parses the continuation line of Paper's tick-times output: "2.5/2.1/5.7, 2.5/2.1/5.9, 3.0/2.1/37.2". */
+export function parseTickTimesAverages(line: string): number[] | null {
+  const clean = cleanLogLine(line);
+  const m =
+    /((?:[0-9]+(?:\.[0-9]+)?\s*\/\s*){2}[0-9]+(?:\.[0-9]+)?(?:\s*,\s*(?:[0-9]+(?:\.[0-9]+)?\s*\/\s*){2}[0-9]+(?:\.[0-9]+)?)+)/.exec(
+      clean,
+    );
+  if (!m) return null;
+  const groups = m[1]!.split(',').map((group) => group.split('/').map((v) => Number(v.trim())));
+  if (!groups.every((g) => g.length === 3 && g.every((v) => Number.isFinite(v)))) return null;
+  return groups.map((g) => Math.round(g[0]! * 100) / 100);
+}
+
+/** Picks the most representative average from tick-times groups using the header labels (prefers the 1m window). */
+export function pickTickTimesAverage(labels: string[], averages: number[]): number | null {
+  if (!averages.length) return null;
+  const normalize = (v: string) => v.toLowerCase().replace(/\s+/g, '');
+  const idx = labels.findIndex((l) => ['1m', '1min', '1minute', '1minutes'].includes(normalize(l)));
+  const chosen = idx >= 0 && idx < averages.length ? averages[idx] : averages[averages.length - 1];
+  return typeof chosen === 'number' && Number.isFinite(chosen) ? Math.round(chosen * 100) / 100 : null;
+}
+
 export type ConsoleEvent =
   | { type: 'log'; line: string }
   | { type: 'status'; status: ServerStatus }
@@ -159,6 +193,8 @@ interface ServerRuntime {
   /** Deadlines until which automatic probe responses are kept out of the visible console. */
   autoTpsProbeUntil: number;
   autoMsptProbeUntil: number;
+  /** Pending Paper tick-times header so its continuation values line can be parsed into MSPT. */
+  pendingTickTimes: { labels: string[]; at: number } | null;
   /** Pending first-probe timer scheduled right after the server reports Done. */
   probeTimer: NodeJS.Timeout | null;
   /** Timestamps of recent automatic crash restarts, used for the max-restarts-per-window limit. */
@@ -208,6 +244,7 @@ export function createEmptyRuntime(): ServerRuntime {
     lastTpsProbeAt: 0,
     autoTpsProbeUntil: 0,
     autoMsptProbeUntil: 0,
+    pendingTickTimes: null,
     probeTimer: null,
     crashRestarts: [],
     recentJoins: [],
@@ -704,13 +741,36 @@ export class ServerManager {
     if (!rt) return;
     const line = cleanLogLine(rawLine);
     if (!line.trim()) return;
-    const parsedPerf = parsePerformanceLine(line);
     const now = Date.now();
+    if (rt.pendingTickTimes && now - rt.pendingTickTimes.at > 3000) rt.pendingTickTimes = null;
+    // Newer Paper `/mspt` splits its report across two lines:
+    //   Server tick times (avg/min/max) from last 5s, 10s, 1m:
+    //   2.5/2.1/5.7, 2.5/2.1/5.9, 3.0/2.1/37.2
+    const tickHeader = parseTickTimesHeader(line);
+    let parsedPerf = parsePerformanceLine(line);
+    let tickValues: number[] | null = null;
+    if (!tickHeader && parsedPerf.mspt === null) {
+      const averages = parseTickTimesAverages(line);
+      if (averages && (rt.pendingTickTimes || rt.autoMsptProbeUntil >= now)) {
+        tickValues = averages;
+        const labels = rt.pendingTickTimes?.labels ?? ['5s', '10s', '1m'];
+        const chosen = pickTickTimesAverage(labels, averages);
+        if (chosen !== null) parsedPerf = { ...parsedPerf, mspt: chosen };
+      }
+    }
+    if (tickHeader) {
+      rt.pendingTickTimes = { labels: tickHeader.labels, at: now };
+    } else if (rt.pendingTickTimes && (parsedPerf.mspt !== null || tickValues !== null)) {
+      rt.pendingTickTimes = null;
+    }
     // Automatic TPS/MSPT probe replies are parsed into metrics but kept out of the visible console.
-    const hideAutoTps = parsedPerf.tps !== null && rt.autoTpsProbeUntil >= now;
-    const hideAutoMspt = parsedPerf.mspt !== null && rt.autoMsptProbeUntil >= now;
+    const isTpsReply = parsedPerf.tps !== null;
+    const isMsptReply = parsedPerf.mspt !== null || tickHeader !== null || tickValues !== null;
+    const hideAutoTps = isTpsReply && rt.autoTpsProbeUntil >= now;
+    const hideAutoMspt = isMsptReply && rt.autoMsptProbeUntil >= now;
     if (hideAutoTps) rt.autoTpsProbeUntil = 0;
-    if (hideAutoMspt) rt.autoMsptProbeUntil = 0;
+    // Keep the MSPT window open across the header line until the values line has been seen.
+    if (hideAutoMspt && parsedPerf.mspt !== null) rt.autoMsptProbeUntil = 0;
     if (!hideAutoTps && !hideAutoMspt) this.pushLog(serverId, line);
     const server = this.getServerRow(serverId);
     let changed = false;
@@ -752,9 +812,14 @@ export class ServerManager {
       if (changed === false) this.emitStatusIfOnline(server, rt);
     }
 
-    let m = /(?:^|[\s>:\]])([A-Za-z0-9_]{1,16}) joined the game\s*$/.exec(line);
-    if (m) {
-      const player = m[1]!;
+    // Paper join lines can carry arbitrary terminal/panel prefixes (e.g. ">....[04:14:50 INFO]:")
+    // and trailing prompt/control noise, so never anchor to the end of the line. AuthMe may be the
+    // only plugin-level confirmation that a player completed login, so treat its success line too.
+    const joinMatch =
+      /(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]{1,16})\s+joined the game\b/i.exec(line) ??
+      /\[AuthMe\]\s+([A-Za-z0-9_]{1,16})\s+logged in\b/i.exec(line);
+    if (joinMatch) {
+      const player = joinMatch[1]!;
       if (!rt.players.has(player)) {
         rt.players.add(player);
         changed = true;
@@ -795,9 +860,9 @@ export class ServerManager {
         }
       }
     }
-    m = /(?:^|[\s>:\]])([A-Za-z0-9_]{1,16}) left the game\s*$/.exec(line);
-    if (m) {
-      const player = m[1]!;
+    const leaveMatch = /(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]{1,16})\s+left the game\b/i.exec(line);
+    if (leaveMatch) {
+      const player = leaveMatch[1]!;
       if (rt.players.delete(player)) changed = true;
       if (server) {
         const joinedAt = rt.joinTimes.get(player.toLowerCase());
@@ -812,12 +877,22 @@ export class ServerManager {
         this.ctx.players.recordHistory(serverId, player, 'leave', detail);
       }
     }
-    m = /There are\s+(\d+)\s*(?:(?:of a max|out of (?:a )?max(?:imum)?|of max)(?: of)?|\/)\s*(\d+)\s*players online[:.]?\s*(.*)$/i.exec(line);
-    if (m) {
-      const names = m[3]!
-        .split(',')
-        .map((s) => s.trim())
-        .filter((s) => /^[A-Za-z0-9_]{1,16}$/.test(s));
+    const listMatch =
+      /There are\s+(\d+)\s*(?:(?:of a max|out of (?:a )?max(?:imum)?|of max)(?:\s+of)?|\/)\s*(\d+)\s*players online[:.]?\s*(.*)$/i.exec(
+        line,
+      );
+    if (listMatch) {
+      const names: string[] = [];
+      for (const part of listMatch[3]!.split(',')) {
+        // Drop any leftover prompt/prefix noise around the name, then accept the first valid MC name token.
+        const tokens = part
+          .replace(/[^A-Za-z0-9_]+/g, ' ')
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean);
+        const name = tokens.find((t) => /^[A-Za-z0-9_]{1,16}$/.test(t));
+        if (name && !names.includes(name)) names.push(name);
+      }
       const before = [...rt.players].join(',');
       if (names.join(',') !== before) {
         rt.players = new Set(names);
@@ -825,7 +900,7 @@ export class ServerManager {
       }
     }
     // Player-level chat messages from muted players: remind them (the panel cannot cancel chat output).
-    const chatMatch = /(?:^|[\s>])<([A-Za-z0-9_]{1,16})> /.exec(line);
+    const chatMatch = /<([A-Za-z0-9_]{1,16})>\s/.exec(line);
     if (chatMatch && server) {
       const muted = this.ctx.players.activeMute(serverId, chatMatch[1]!);
       if (muted) {
@@ -899,6 +974,7 @@ export class ServerManager {
     rt.lastTpsProbeAt = 0;
     rt.autoTpsProbeUntil = 0;
     rt.autoMsptProbeUntil = 0;
+    rt.pendingTickTimes = null;
     const info = await this.ctx.runtime.inspectContainer(server.container_id!);
     rt.lastRestartCount = info?.restartCount ?? 0;
     rt.containerState = info?.state ?? 'created';
@@ -938,6 +1014,9 @@ export class ServerManager {
       clearTimeout(rt.probeTimer);
       rt.probeTimer = null;
     }
+    rt.autoTpsProbeUntil = 0;
+    rt.autoMsptProbeUntil = 0;
+    rt.pendingTickTimes = null;
     rt.phase = 'stopping';
     this.emitStatus(server, rt);
     this.ctx.audit.log({ user: actor?.user ?? null, action: 'server.stop', server, ip: actor?.ip ?? null });

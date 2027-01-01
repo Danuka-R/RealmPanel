@@ -84,15 +84,31 @@ export function timestampForFile(d: Date = new Date()): string {
   return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}-${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}`;
 }
 
-/** Removes ANSI escape sequences, Minecraft § formatting codes and carriage returns from a log line. */
+/**
+ * Removes terminal control/ANSI sequences, Minecraft formatting codes (including §x hex colours),
+ * carriage returns and other non-printable control characters from a console log line.
+ * Paper running in a Docker TTY can emit cursor/erase sequences or terminal prompts around log lines.
+ */
 export function cleanLogLine(line: string): string {
-  return line
-    // eslint-disable-next-line no-control-regex
-    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
-    .replace(/\u00a7[0-9a-fk-or]/gi, '')
-    .replace(/\r/g, '')
-    // eslint-disable-next-line no-control-regex
-    .replace(/\u0000/g, '');
+  return (
+    line
+      // OSC sequences: ESC ] ... BEL or ESC ] ... ESC \
+      // eslint-disable-next-line no-control-regex
+      .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+      // CSI sequences: ESC [ params intermediates final
+      // eslint-disable-next-line no-control-regex
+      .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+      // Other two-byte ESC sequences.
+      // eslint-disable-next-line no-control-regex
+      .replace(/\u001b[@-_]/g, '')
+      // Minecraft §x§R§R§G§G§B§B hex colours, then classic § formatting codes.
+      .replace(/\u00a7x(?:\u00a7[0-9a-f]){6}/gi, '')
+      .replace(/\u00a7[0-9a-fk-or]/gi, '')
+      .replace(/\r/g, '')
+      // Remaining control characters (keep tabs readable).
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+  );
 }
 
 export function fileExists(p: string): boolean {

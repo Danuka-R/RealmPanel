@@ -569,4 +569,50 @@ describe('player lists: whitelist, ops, bans, mutes, history, import/export, sha
     await power(t.app, token, serverId, 'stop');
     await waitForState(t.app, token, serverId, 'offline');
   }, 90_000);
+
+  it('parses the exact live >.... prefixed Paper/AuthMe console stream for online players', async () => {
+    expect((await req('PUT', `/api/servers/${serverId}/security`, { antiBotEnabled: false, antiBotWhitelistOnly: false, antiBotMinPlaytimeSec: 0 })).statusCode).toBe(200);
+    expect((await power(t.app, token, serverId, 'start')).statusCode).toBe(200);
+    await waitForState(t.app, token, serverId, 'online');
+    const cid = () => t.app.ctx.servers.getServerRow(serverId)!.container_id!;
+    const raw = (line: string) => t.runtime.emitRawLog(cid(), line);
+
+    // Exact live prefix format the panel receives from the Paper container.
+    raw('>....[04:14:50 INFO]: Venom_Strike69 joined the game');
+    await waitFor(async () => (await manage()).online.includes('Venom_Strike69'));
+
+    raw('>....[04:14:54 INFO]: There are 1 of a max of 20 players online: Venom_Strike69');
+    await waitFor(async () => {
+      const on = (await manage()).online as string[];
+      return on.length === 1 && on[0] === 'Venom_Strike69';
+    });
+
+    // AuthMe confirms login; use it as an online fallback when a join line is missed.
+    raw('>....[04:14:55 INFO]: [AuthMe] Venom_Strike69 logged in with session 1234567890 at /127.0.0.1');
+    raw('>....[04:14:56 INFO]: [AuthMe] Alex_AuthMe logged in with session 9876543210 at /127.0.0.1');
+    await waitFor(async () => (await manage()).online.includes('Alex_AuthMe'));
+
+    // Colour codes (including §x hex colours) and trailing terminal prompt noise must not break parsing.
+    raw('>....[04:14:57 INFO]: There are 2 of a max of 20 players online: §x§a§a§a§a§a§aVenom_Strike69§r, §aAlex_AuthMe§r> ');
+    await waitFor(async () => {
+      const on = (await manage()).online as string[];
+      return on.includes('Venom_Strike69') && on.includes('Alex_AuthMe');
+    });
+
+    // A muted chat line with the same prefix still triggers the mute reminder.
+    expect((await req('POST', `/api/servers/${serverId}/players/mute`, { player: 'Venom_Strike69', reason: 'Spam', durationMinutes: 5 })).statusCode).toBe(200);
+    raw('>....[04:14:58 INFO]: <Venom_Strike69> hello from live');
+    await waitFor(() =>
+      t.app.ctx.servers.getConsoleBuffer(serverId, 500).some((l) => l.includes('Executed command: tell Venom_Strike69 You are muted: Spam')),
+    );
+
+    // Leave lines with the live prefix (and possible trailing prompt noise) remove the player.
+    raw('>....[04:14:59 INFO]: Venom_Strike69 left the game');
+    await waitFor(async () => !(await manage()).online.includes('Venom_Strike69'));
+    raw('>....[04:15:00 INFO]: There are 0 of a max of 20 players online:');
+    await waitFor(async () => (await manage()).online.length === 0);
+
+    await power(t.app, token, serverId, 'stop');
+    await waitForState(t.app, token, serverId, 'offline');
+  }, 90_000);
 });

@@ -15,6 +15,7 @@ import {
   power,
   seedModrinth,
   setupAdmin,
+  waitFor,
   waitForState,
   type TestApp,
 } from './helpers.js';
@@ -581,6 +582,47 @@ describe('server tools: world templates, regenerate, export/import, clone, datap
     ]);
     // The manual reply above was not swallowed by the automatic-probe suppression.
     expect(t.app.ctx.servers.getConsoleBuffer(serverId, 600).some((l) => /TPS from last 1m/.test(l))).toBe(true);
+
+    await power(t.app, token, serverId, 'stop');
+    await waitForState(t.app, token, serverId, 'offline');
+  });
+
+  it('suppresses and parses the exact live >.... prefixed Paper tick-times probe replies', async () => {
+    expect((await power(t.app, token, serverId, 'start')).statusCode).toBe(200);
+    await waitForState(t.app, token, serverId, 'online');
+    const row = t.app.ctx.servers.getServerRow(serverId)!;
+    const cid = row.container_id!;
+    const rt = t.app.ctx.servers.getRuntime(serverId);
+    rt.lastTpsProbeAt = Number.MAX_SAFE_INTEGER;
+    t.app.ctx.db.prepare('DELETE FROM tps_samples WHERE server_id = ?').run(serverId);
+    rt.lastTpsSampleAt = 0;
+    rt.tps = null;
+    rt.mspt = null;
+
+    // Simulate the probe window while the Paper console stream delivers the exact live lines.
+    rt.autoTpsProbeUntil = Date.now() + 5000;
+    rt.autoMsptProbeUntil = Date.now() + 5000;
+    const consoleBefore = t.app.ctx.servers.getConsoleBuffer(serverId, 600).slice();
+    t.runtime.emitRawLog(cid, '>....[04:14:47 INFO]: TPS from last 1m, 5m, 15m: 19.95, 20.0, 20.0');
+    t.runtime.emitRawLog(cid, '>....[04:14:47 INFO]: Server tick times (avg/min/max) from last 5s, 10s, 1m:');
+    t.runtime.emitRawLog(cid, '>....[04:14:47 INFO]: 2.5/2.1/5.7, 2.5/2.1/5.9, 3.0/2.1/37.2');
+
+    await waitFor(() => t.app.ctx.servers.getRuntime(serverId).mspt === 3);
+    const perf = (await req('GET', `/api/servers/${serverId}/performance`)).json();
+    expect(perf.latestTps).toBe(19.95);
+    expect(perf.latestMspt).toBe(3);
+    expect(perf.samples).toHaveLength(1);
+    expect(perf.samples[0]).toMatchObject({ tps: 19.95, mspt: 3 });
+    const consoleAfter = t.app.ctx.servers.getConsoleBuffer(serverId, 600);
+    expect(consoleAfter.slice(consoleBefore.length)).toEqual([]);
+    expect(consoleAfter.slice(consoleBefore.length).filter((l) => /TPS from last|tick times|2\.5\/2\.1/.test(l))).toEqual([]);
+
+    // Once the probe window has passed, manual output remains visible again.
+    rt.autoTpsProbeUntil = 0;
+    rt.autoMsptProbeUntil = 0;
+    t.runtime.emitRawLog(cid, '>....[04:14:48 INFO]: TPS from last 1m, 5m, 15m: 18.5, 19.0, 19.5');
+    await waitFor(() => t.app.ctx.servers.getConsoleBuffer(serverId, 600).some((l) => l.includes('TPS from last 1m, 5m, 15m: 18.5')));
+    expect((await req('GET', `/api/servers/${serverId}/performance`)).json().latestTps).toBe(18.5);
 
     await power(t.app, token, serverId, 'stop');
     await waitForState(t.app, token, serverId, 'offline');
