@@ -131,9 +131,9 @@ export function ModrinthBrowser({ server, onInstalled, onClose }: { server: Serv
     if (!resolved || installing) return;
     setInstalling(true);
     try {
-      const res = await api.post<{ installed: Addon[]; resolved: ResolveResult; addons: Addon[] }>(`/api/servers/${server.id}/modrinth/install`, { projectId: resolved.main.projectId });
+      const res = await api.post<{ installed: Addon[]; resolved: ResolveResult; addons: Addon[]; notice?: string; restarted?: boolean }>(`/api/servers/${server.id}/modrinth/install`, { projectId: resolved.main.projectId });
       const count = res.installed.length;
-      toast.success(count === 1 ? `Installed ${res.resolved.main.title}` : `Installed ${res.resolved.main.title} and ${count - 1} dependency file(s)`);
+      toast.success(res.notice ?? (count === 1 ? `Installed ${res.resolved.main.title}` : `Installed ${res.resolved.main.title} and ${count - 1} dependency file(s)`));
       onInstalled(res.addons);
       onClose();
     } catch (err) {

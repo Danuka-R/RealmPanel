@@ -185,7 +185,7 @@ export function AddonsTab({
       : '';
     Alert.alert(
       `Install ${bundle.name}?`,
-      `RealmPanel downloads ${bundle.name} and all required dependencies that match this server, then installs them.${ports}\n\nRestart the server afterwards.`,
+      `RealmPanel downloads ${bundle.name} and all required dependencies that match this server, then installs them.${ports}\n\nIf the server is running, RealmPanel restarts it automatically so the new ports and files load.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -198,7 +198,7 @@ export function AddonsTab({
                 const res = await installAddonBundle(serverId, bundle.id);
                 setBundleResult(res);
                 const fresh = res.projects.filter((p) => p.status === 'installed').length;
-                toast.success(`${bundle.name}: ${fresh === 0 ? 'everything was already installed.' : `${fresh} ${fresh === 1 ? 'project' : 'projects'} installed. Restart the server.`}`);
+                toast.success(res.notice ?? `${bundle.name}: ${fresh === 0 ? 'everything was already installed.' : `${fresh} ${fresh === 1 ? 'project' : 'projects'} installed.`}`);
                 await refreshAll(true);
               } catch (err) {
                 toast.error(errorMessage(err));
@@ -280,7 +280,7 @@ export function AddonsTab({
     try {
       const res = await modrinthInstall(serverId, resolved.main.projectId);
       const count = res.installed.length;
-      toast.success(`${count} ${count === 1 ? 'file' : 'files'} installed. Reload the server to use ${resolved.main.title}.`);
+      toast.success(res.notice ?? `${count} ${count === 1 ? 'file' : 'files'} installed. Reload the server to use ${resolved.main.title}.`);
       setResolved(null);
       await refreshAll(true);
       reloadResults();
@@ -298,8 +298,8 @@ export function AddonsTab({
     }
     setUpdatingId(a.id);
     try {
-      await updateAddonById(serverId, a.id);
-      toast.success(`${a.project_title || a.filename} updated. Restart the server to load it.`);
+      const res = await updateAddonById(serverId, a.id);
+      toast.success(res.notice ?? `${a.project_title || a.filename} updated. Restart the server to load it.`);
       await refreshAll(true);
     } catch (err) {
       toast.error(errorMessage(err));
@@ -316,8 +316,8 @@ export function AddonsTab({
     const enable = a.enabled === 0;
     setTogglingId(a.id);
     try {
-      await toggleAddon(serverId, a.id, enable);
-      toast.success(`${a.project_title || a.filename} ${enable ? 'enabled' : 'disabled'}. Restart the server to apply.`);
+      const res = await toggleAddon(serverId, a.id, enable);
+      toast.success(res.notice ?? `${a.project_title || a.filename} ${enable ? 'enabled' : 'disabled'}. Restart the server to apply.`);
       await refreshAll(true);
     } catch (err) {
       toast.error(errorMessage(err));
@@ -337,8 +337,8 @@ export function AddonsTab({
           setRemovingId(a.id);
           void (async () => {
             try {
-              await deleteAddon(serverId, a.id);
-              toast.success('Removed.');
+              const res = await deleteAddon(serverId, a.id);
+              toast.success(res.notice ?? 'Removed.');
               await refreshAll(true);
             } catch (err) {
               toast.error(errorMessage(err));
@@ -460,8 +460,8 @@ export function AddonsTab({
         {bundleResult ? (
           <Notice
             kind="success"
-            text={`${bundleResult.projects.length} project${bundleResult.projects.length === 1 ? '' : 's'} handled${bundleResult.projects.some((p) => p.status === 'installed') ? ' — restart the server to load them' : ' (already installed)'}.${
-              bundleResult.ports.length ? ` Open ${bundleResult.ports.map((p) => `${p.protocol.toUpperCase()} ${p.port}`).join(', ')} in your firewall.` : ''
+            text={`${bundleResult.notice ?? `${bundleResult.projects.length} project${bundleResult.projects.length === 1 ? '' : 's'} handled`}.${
+              bundleResult.ports.length ? ` Open ${bundleResult.ports.map((p) => `${p.protocol.toUpperCase()} ${p.port}`).join(', ')} in your firewall if needed.` : ''
             }`}
           />
         ) : null}

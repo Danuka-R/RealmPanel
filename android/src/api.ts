@@ -228,6 +228,18 @@ export interface InstallResult {
   installed: Addon[];
   resolved: ResolveResult;
   addons: Addon[];
+  restarted?: boolean;
+  containerRefreshed?: boolean;
+  restartRequired?: boolean;
+  notice?: string;
+}
+
+export interface AddonActionResult {
+  addon: Addon;
+  notice?: string;
+  restarted?: boolean;
+  containerRefreshed?: boolean;
+  restartRequired?: boolean;
 }
 
 export type PowerAction = 'start' | 'stop' | 'restart' | 'kill';
@@ -483,8 +495,8 @@ export async function listAddons(id: string): Promise<AddonList> {
   return request('GET', `/api/servers/${encodeURIComponent(id)}/addons`);
 }
 
-export async function deleteAddon(id: string, addonId: string): Promise<void> {
-  await request('DELETE', `/api/servers/${encodeURIComponent(id)}/addons/${encodeURIComponent(addonId)}`);
+export async function deleteAddon(id: string, addonId: string): Promise<{ ok: boolean; notice?: string; restarted?: boolean }> {
+  return request('DELETE', `/api/servers/${encodeURIComponent(id)}/addons/${encodeURIComponent(addonId)}`);
 }
 
 export async function modrinthSearch(id: string, query: string, offset: number, showIncompatible: boolean): Promise<SearchResult> {
@@ -543,6 +555,10 @@ export interface AddonBundleInstallResult {
   projects: Array<{ projectId: string; title: string; version: string; status: 'installed' | 'already_installed' }>;
   ports: Array<{ port: number; protocol: string; note: string }>;
   restartRequired: boolean;
+  restarted?: boolean;
+  containerRefreshed?: boolean;
+  portsPublished?: boolean;
+  notice?: string;
 }
 
 export interface AddonSafetyEntry {
@@ -686,17 +702,15 @@ export async function getAddonSafety(id: string): Promise<AddonSafetyResponse> {
   return request('GET', `/api/servers/${encodeURIComponent(id)}/addons/safety`);
 }
 
-export async function toggleAddon(id: string, addonId: string, enabled: boolean): Promise<Addon> {
-  const r = await request<{ addon: Addon }>('POST', `/api/servers/${encodeURIComponent(id)}/addons/${encodeURIComponent(addonId)}/toggle`, { body: { enabled } });
-  return r.addon;
+export async function toggleAddon(id: string, addonId: string, enabled: boolean): Promise<AddonActionResult> {
+  return request<AddonActionResult>('POST', `/api/servers/${encodeURIComponent(id)}/addons/${encodeURIComponent(addonId)}/toggle`, { body: { enabled } });
 }
 
-export async function updateAddonById(id: string, addonId: string): Promise<Addon> {
-  const r = await request<{ addon: Addon }>('POST', `/api/servers/${encodeURIComponent(id)}/addons/${encodeURIComponent(addonId)}/update`, {
+export async function updateAddonById(id: string, addonId: string): Promise<AddonActionResult> {
+  return request<AddonActionResult>('POST', `/api/servers/${encodeURIComponent(id)}/addons/${encodeURIComponent(addonId)}/update`, {
     body: {},
     timeoutMs: 5 * 60 * 1000,
   });
-  return r.addon;
 }
 
 export async function getPlayersManage(id: string): Promise<PlayersManageResponse> {

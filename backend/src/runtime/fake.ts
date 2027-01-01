@@ -26,6 +26,7 @@ interface FakeContainer {
   ops: Set<string>;
   bans: Set<string>;
   stopHandler: ((line: string) => void) | null;
+  sentCommands: string[];
 }
 
 function stamp(): string {
@@ -80,6 +81,7 @@ export class FakeRuntime implements ContainerRuntime {
       ops: new Set(),
       bans: new Set(),
       stopHandler: null,
+      sentCommands: [],
     });
     return id;
   }
@@ -96,11 +98,14 @@ export class FakeRuntime implements ContainerRuntime {
     c.timers = [];
   }
 
-  private push(c: FakeContainer, message: string): void {
-    const line = `[${stamp()}] [Server thread/INFO]: ${message}`;
+  private emit(c: FakeContainer, line: string): void {
     c.buffer.push(line);
     if (c.buffer.length > 1000) c.buffer.shift();
     for (const sub of c.subscribers) sub(line);
+  }
+
+  private push(c: FakeContainer, message: string): void {
+    this.emit(c, `[${stamp()}] [Server thread/INFO]: ${message}`);
   }
 
   private finish(c: FakeContainer, exitCode: number, message?: string): void {
@@ -208,6 +213,12 @@ export class FakeRuntime implements ContainerRuntime {
       case 'say':
         this.push(c, `[Server] ${args.join(' ')}`);
         break;
+      case 'tps':
+        this.push(c, 'TPS from last 1m, 5m, 15m: 20.0, 20.0, 20.0');
+        break;
+      case 'mspt':
+        this.push(c, 'MSPT from last 1m, 5m, 15m: 12.5, 10.0, 9.5');
+        break;
       case 'help':
         this.push(c, '--- Showing help: /help, /list, /stop, /whitelist, /op, /deop, /kick, /ban, /pardon');
         break;
@@ -252,10 +263,22 @@ export class FakeRuntime implements ContainerRuntime {
     this.push(c, message);
   }
 
+  /** Test helper: simulate a raw console line exactly as Paper/Docker would emit it (no panel prefix). */
+  emitRawLog(id: string, line: string): void {
+    const c = this.containers.get(id);
+    if (!c || c.state !== 'running') return;
+    this.emit(c, line);
+  }
+
   /** Test helper: listen for stdin commands written to the attached console. */
   onStdin(id: string, handler: ((line: string) => void) | null): void {
     const c = this.containers.get(id);
     if (c) c.stopHandler = handler;
+  }
+
+  /** Test helper: commands previously written to the fake console stdin. */
+  sentCommands(id: string): string[] {
+    return [...(this.containers.get(id)?.sentCommands ?? [])];
   }
 
   getContainerByServerName(prefix: string): FakeContainer | undefined {
@@ -274,6 +297,7 @@ export class FakeRuntime implements ContainerRuntime {
       finishedAt: c.finishedAt,
       image: c.spec.image,
       labels: c.spec.labels,
+      ports: c.spec.ports.map((p) => ({ ...p })),
     };
   }
 
@@ -325,7 +349,10 @@ export class FakeRuntime implements ContainerRuntime {
         while ((idx = pending.indexOf('\n')) >= 0) {
           const line = pending.slice(0, idx).replace(/\r$/, '');
           pending = pending.slice(idx + 1);
-          if (line.trim()) c.stopHandler?.(line);
+          if (line.trim()) {
+            c.sentCommands.push(line.trim());
+            c.stopHandler?.(line);
+          }
         }
         cb();
       },

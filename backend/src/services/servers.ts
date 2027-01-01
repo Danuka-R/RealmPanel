@@ -10,6 +10,7 @@ import type { AppContext } from '../context.js';
 import type {
   ContainerInfo,
   ContainerSpec,
+  PortMapping,
 } from '../runtime/types.js';
 import type { InstallState, LaunchMode, ServerPhase, ServerRow, ServerStatus, ServerType } from '../types.js';
 import { isSupportedJava, javaImageFor } from '../minecraft/java.js';
@@ -68,6 +69,34 @@ export function parseCustomJvmArgs(input: string | null | undefined): string[] {
 const MAX_LOG_BUFFER = 600;
 const MAX_HISTORY = 120;
 const LOG_TAIL_ON_ATTACH = 200;
+/** How often the panel asks a running Paper server for `tps` and `mspt`. */
+const PERFORMANCE_PROBE_INTERVAL_MS = 10_000;
+/** How long the automatic probe response is expected and kept out of the visible console. */
+const PERFORMANCE_PROBE_WINDOW_MS = 5000;
+
+/** Extracts TPS/MSPT values from Paper's `/tps` and `/mspt` console output (including § colors and log prefixes). */
+export function parsePerformanceLine(line: string): { tps: number | null; mspt: number | null } {
+  let tps: number | null = null;
+  let mspt: number | null = null;
+  const clean = cleanLogLine(line);
+  const tpsMatch =
+    /\bTPS from last [^:]*:\s*\*?\s*([0-9]+(?:\.[0-9]+)?)/i.exec(clean) ??
+    /\bTPS:\s*\*?\s*([0-9]+(?:\.[0-9]+)?)/i.exec(clean);
+  if (tpsMatch) {
+    const v = Number(tpsMatch[1]);
+    if (Number.isFinite(v) && v >= 0 && v <= 1000) tps = Math.round(v * 100) / 100;
+  }
+  const msptMatch =
+    /\bMSPT from last [^:]*:\s*\*?\s*([0-9]+(?:\.[0-9]+)?)/i.exec(clean) ??
+    /\bMSPT:\s*\*?\s*([0-9]+(?:\.[0-9]+)?)/i.exec(clean) ??
+    // Newer Paper `/mspt`: "Server tick times (avg/min/max) from last 5s, 1m, 5m:" followed by "1m: 38.75/30.0/55.5".
+    /(?:^|[\s:\]])1m:\s*([0-9]+(?:\.[0-9]+)?)\s*\/\s*[0-9.]+\s*\/\s*[0-9.]+/i.exec(clean);
+  if (msptMatch) {
+    const v = Number(msptMatch[1]);
+    if (Number.isFinite(v) && v >= 0 && v <= 1_000_000) mspt = Math.round(v * 100) / 100;
+  }
+  return { tps, mspt };
+}
 
 export type ConsoleEvent =
   | { type: 'log'; line: string }
@@ -85,6 +114,15 @@ interface ServerJob {
   progress: string;
   actor?: BackupActor;
   customJava?: number;
+}
+
+export interface AddonPortSyncResult {
+  /** True when the container was recreated (now or on the next start) because the port bindings changed. */
+  changed: boolean;
+  /** True when a running server was restarted so the new port bindings are active immediately. */
+  restarted: boolean;
+  /** True when the container was running at the time the add-on change was applied. */
+  wasRunning: boolean;
 }
 
 interface ServerRuntime {
@@ -116,6 +154,13 @@ interface ServerRuntime {
   mspt: number | null;
   /** Timestamp of the last row written to tps_samples (throttles inserts to 1/sec). */
   lastTpsSampleAt: number;
+  /** Last time the automatic `tps`/`mspt` probe was written to the console. */
+  lastTpsProbeAt: number;
+  /** Deadlines until which automatic probe responses are kept out of the visible console. */
+  autoTpsProbeUntil: number;
+  autoMsptProbeUntil: number;
+  /** Pending first-probe timer scheduled right after the server reports Done. */
+  probeTimer: NodeJS.Timeout | null;
   /** Timestamps of recent automatic crash restarts, used for the max-restarts-per-window limit. */
   crashRestarts: number[];
   /** Recent join attempts for the anti-bot join-rate limiter. */
@@ -160,6 +205,10 @@ export function createEmptyRuntime(): ServerRuntime {
     tps: null,
     mspt: null,
     lastTpsSampleAt: 0,
+    lastTpsProbeAt: 0,
+    autoTpsProbeUntil: 0,
+    autoMsptProbeUntil: 0,
+    probeTimer: null,
     crashRestarts: [],
     recentJoins: [],
     joinTimes: new Map(),
@@ -228,6 +277,10 @@ export class ServerManager {
     this.reconcileTimer = null;
     for (const rt of this.runtimes.values()) {
       rt.shuttingDown = true;
+      if (rt.probeTimer) {
+        clearTimeout(rt.probeTimer);
+        rt.probeTimer = null;
+      }
       this.detachWatchers(rt);
       rt.subscribers.clear();
     }
@@ -262,7 +315,12 @@ export class ServerManager {
         if (rt.job) continue;
         const status = await this.getStatus(server, { sample: false });
         if (status.containerState === 'running' && server.container_id) {
+          // Pick up add-on ports added before this fix (or edited directly): recreate/restart once
+          // if the live bindings differ from the ports required by the enabled add-ons.
+          const synced = await this.syncAddonPorts(server.id);
+          if (synced.restarted) continue;
           await this.sampleStats(server, rt);
+          if (status.state === 'online') await this.probePerformance(server, rt);
         }
       } catch (err) {
         this.ctx.log?.warn?.({ err, serverId: server.id }, 'Failed to reconcile server');
@@ -611,12 +669,49 @@ export class ServerManager {
     }
   }
 
+  /**
+   * Periodically asks Paper for `/tps` and `/mspt` (Paper does not log them on its own).
+   * The replies are parsed into TPS samples and suppressed from the visible console.
+   */
+  async probePerformance(server: ServerRow, rt = this.getRuntime(server.id), force = false): Promise<boolean> {
+    if (rt.shuttingDown || !server.container_id) return false;
+    // Only Paper and its forks ship the `tps` and `mspt` console commands; other server types
+    // would answer with "Unknown command" and clutter the console.
+    if (server.type !== 'paper' && server.type !== 'purpur') return false;
+    const now = Date.now();
+    if (!force && now - rt.lastTpsProbeAt < PERFORMANCE_PROBE_INTERVAL_MS) return false;
+    if (rt.phase !== 'online') return false;
+    const status = await this.getStatus(server, { sample: false });
+    if (status.containerState !== 'running') return false;
+    if (!rt.attachStream) await this.openAttach(server, rt);
+    if (!rt.attachStream) return false;
+    rt.lastTpsProbeAt = now;
+    rt.autoTpsProbeUntil = now + PERFORMANCE_PROBE_WINDOW_MS;
+    rt.autoMsptProbeUntil = now + PERFORMANCE_PROBE_WINDOW_MS;
+    try {
+      rt.attachStream.write('tps\nmspt\n');
+      return true;
+    } catch (err) {
+      rt.autoTpsProbeUntil = 0;
+      rt.autoMsptProbeUntil = 0;
+      this.ctx.log?.warn?.({ err, serverId: server.id }, 'Could not request TPS from the server');
+      return false;
+    }
+  }
+
   private ingestLine(serverId: string, rawLine: string): void {
     const rt = this.runtimes.get(serverId);
     if (!rt) return;
     const line = cleanLogLine(rawLine);
     if (!line.trim()) return;
-    this.pushLog(serverId, line);
+    const parsedPerf = parsePerformanceLine(line);
+    const now = Date.now();
+    // Automatic TPS/MSPT probe replies are parsed into metrics but kept out of the visible console.
+    const hideAutoTps = parsedPerf.tps !== null && rt.autoTpsProbeUntil >= now;
+    const hideAutoMspt = parsedPerf.mspt !== null && rt.autoMsptProbeUntil >= now;
+    if (hideAutoTps) rt.autoTpsProbeUntil = 0;
+    if (hideAutoMspt) rt.autoMsptProbeUntil = 0;
+    if (!hideAutoTps && !hideAutoMspt) this.pushLog(serverId, line);
     const server = this.getServerRow(serverId);
     let changed = false;
 
@@ -628,6 +723,16 @@ export class ServerManager {
         rt.intendedStop = false;
         changed = true;
       }
+      // Ask for the first automatic TPS/MSPT sample shortly after Paper is ready.
+      rt.lastTpsProbeAt = 0;
+      if (rt.probeTimer) clearTimeout(rt.probeTimer);
+      rt.probeTimer = setTimeout(() => {
+        rt.probeTimer = null;
+        if (rt.shuttingDown || rt.phase !== 'online') return;
+        const fresh = this.getServerRow(serverId);
+        if (fresh) void this.probePerformance(fresh, rt).catch(() => undefined);
+      }, 1200);
+      rt.probeTimer.unref?.();
       void this.ctx.alerts.serverAlert(serverId, 'security', {
         title: 'Server started',
         description: `**${server?.name ?? 'Server'}** is now online.`,
@@ -641,32 +746,19 @@ export class ServerManager {
       }
     }
 
-    // ---- TPS / MSPT parsing (Paper "TPS from last 1m, 5m, 15m: ..." and common server monitors)
-    let tps: number | null = null;
-    let mspt: number | null = null;
-    const tpsMatch = /TPS from last [^:]*:\s*\*?([0-9]+(?:\.[0-9]+)?)/i.exec(line) ?? /\bTPS:\s*\*?([0-9]+(?:\.[0-9]+)?)/i.exec(line);
-    if (tpsMatch) {
-      const v = Number(tpsMatch[1]);
-      if (Number.isFinite(v) && v >= 0 && v <= 1000) tps = Math.round(v * 100) / 100;
-    }
-    const msptMatch = /MSPT from last [^:]*:\s*\*?([0-9]+(?:\.[0-9]+)?)/i.exec(line) ?? /\bMSPT:\s*\*?([0-9]+(?:\.[0-9]+)?)/i.exec(line);
-    if (msptMatch) {
-      const v = Number(msptMatch[1]);
-      if (Number.isFinite(v) && v >= 0 && v <= 1_000_000) mspt = Math.round(v * 100) / 100;
-    }
-    if (tps !== null || mspt !== null) {
-      this.ctx.tools.recordTpsSample(serverId, tps, mspt, rt.players.size);
+    // ---- TPS / MSPT parsing (Paper `/tps` and `/mspt` replies, with or without a panel/logger prefix)
+    if (parsedPerf.tps !== null || parsedPerf.mspt !== null) {
+      this.ctx.tools.recordTpsSample(serverId, parsedPerf.tps, parsedPerf.mspt, rt.players.size);
       if (changed === false) this.emitStatusIfOnline(server, rt);
     }
 
-    let m = /]: ([A-Za-z0-9_]{1,16}) joined the game\s*$/.exec(line);
+    let m = /(?:^|[\s>:\]])([A-Za-z0-9_]{1,16}) joined the game\s*$/.exec(line);
     if (m) {
       const player = m[1]!;
       if (!rt.players.has(player)) {
         rt.players.add(player);
         changed = true;
       }
-      const now = Date.now();
       rt.joinTimes.set(player.toLowerCase(), now);
       if (server) {
         this.ctx.players.recordHistory(serverId, player, 'join', `Joined the game (${rt.players.size}/${server.max_players} online)`);
@@ -703,7 +795,7 @@ export class ServerManager {
         }
       }
     }
-    m = /]: ([A-Za-z0-9_]{1,16}) left the game\s*$/.exec(line);
+    m = /(?:^|[\s>:\]])([A-Za-z0-9_]{1,16}) left the game\s*$/.exec(line);
     if (m) {
       const player = m[1]!;
       if (rt.players.delete(player)) changed = true;
@@ -720,7 +812,7 @@ export class ServerManager {
         this.ctx.players.recordHistory(serverId, player, 'leave', detail);
       }
     }
-    m = /There are (\d+) of a max(?: of)? (\d+) players online:?\s*(.*)$/.exec(line);
+    m = /There are\s+(\d+)\s*(?:(?:of a max|out of (?:a )?max(?:imum)?|of max)(?: of)?|\/)\s*(\d+)\s*players online[:.]?\s*(.*)$/i.exec(line);
     if (m) {
       const names = m[3]!
         .split(',')
@@ -733,7 +825,7 @@ export class ServerManager {
       }
     }
     // Player-level chat messages from muted players: remind them (the panel cannot cancel chat output).
-    const chatMatch = /]: <([A-Za-z0-9_]{1,16})> /.exec(line);
+    const chatMatch = /(?:^|[\s>])<([A-Za-z0-9_]{1,16})> /.exec(line);
     if (chatMatch && server) {
       const muted = this.ctx.players.activeMute(serverId, chatMatch[1]!);
       if (muted) {
@@ -804,6 +896,9 @@ export class ServerManager {
     rt.exitCode = null;
     rt.intendedStop = false;
     rt.lastInspect = 0;
+    rt.lastTpsProbeAt = 0;
+    rt.autoTpsProbeUntil = 0;
+    rt.autoMsptProbeUntil = 0;
     const info = await this.ctx.runtime.inspectContainer(server.container_id!);
     rt.lastRestartCount = info?.restartCount ?? 0;
     rt.containerState = info?.state ?? 'created';
@@ -839,6 +934,10 @@ export class ServerManager {
       return this.getStatus(server);
     }
     rt.intendedStop = true;
+    if (rt.probeTimer) {
+      clearTimeout(rt.probeTimer);
+      rt.probeTimer = null;
+    }
     rt.phase = 'stopping';
     this.emitStatus(server, rt);
     this.ctx.audit.log({ user: actor?.user ?? null, action: 'server.stop', server, ip: actor?.ip ?? null });
@@ -944,6 +1043,11 @@ export class ServerManager {
 
   /** Removes any container previously created for this server and creates a fresh one. */
   private async createContainer(server: ServerRow): Promise<string> {
+    // The old container's log/attach streams must be dropped before it is removed so the new
+    // container's watchers attach cleanly (important when recreating a running server for new ports).
+    const rt = this.getRuntime(server.id);
+    this.detachWatchers(rt);
+    rt.lastInspect = 0;
     const stale = await this.ctx.runtime.listContainers(`realmpanel.serverId=${server.id}`).catch(() => []);
     for (const c of stale) await this.ctx.runtime.removeContainer(c.id, true).catch(() => undefined);
     if (server.container_id) await this.ctx.runtime.removeContainer(server.container_id, true).catch(() => undefined);
@@ -972,12 +1076,48 @@ export class ServerManager {
     this.ctx.db.prepare('UPDATE servers SET container_id = NULL WHERE id = ?').run(serverId);
   }
 
+  private portsEqual(a: PortMapping[], b: PortMapping[]): boolean {
+    const key = (p: PortMapping) => `${p.hostPort}:${p.containerPort}/${p.protocol}`;
+    const left = a.map(key).sort();
+    const right = b.map(key).sort();
+    return left.length === right.length && left.every((value, index) => value === right[index]);
+  }
+
   private async ensureContainer(server: ServerRow): Promise<void> {
+    const spec = this.buildContainerSpec(server);
     if (server.container_id) {
       const info = await this.ctx.runtime.inspectContainer(server.container_id).catch(() => null);
-      if (info && info.labels['realmpanel.serverId'] === server.id) return;
+      if (info && info.labels['realmpanel.serverId'] === server.id && this.portsEqual(info.ports ?? [], spec.ports)) return;
     }
     await this.createContainer(server);
+  }
+
+  /**
+   * Reconciles a server container's published ports with the currently enabled add-ons.
+   * Running servers are restarted immediately so new ports are usable right away (and removed ports
+   * are unpublished); stopped servers get their container recreated on the next start.
+   */
+  async syncAddonPorts(serverId: string): Promise<AddonPortSyncResult> {
+    const initial = this.getServerRow(serverId);
+    if (!initial || initial.install_state !== 'ready') return { changed: false, restarted: false, wasRunning: false };
+    const rt = this.getRuntime(serverId);
+    if (rt.job) return { changed: false, restarted: false, wasRunning: false };
+    const desired = this.buildContainerSpec(initial).ports;
+    const info = initial.container_id ? await this.ctx.runtime.inspectContainer(initial.container_id).catch(() => null) : null;
+    const valid = Boolean(info && info.labels['realmpanel.serverId'] === serverId);
+    if (!valid) {
+      if (info) await this.removeContainerForRecreate(serverId);
+      return { changed: false, restarted: false, wasRunning: false };
+    }
+    const wasRunning = ['running', 'restarting', 'starting'].includes(info!.state);
+    if (this.portsEqual(info!.ports ?? [], desired)) return { changed: false, restarted: false, wasRunning };
+    if (wasRunning) {
+      await this.restart(this.getServerRow(serverId) ?? initial);
+      rt.lastInspect = 0;
+      return { changed: true, restarted: true, wasRunning };
+    }
+    await this.removeContainerForRecreate(serverId);
+    return { changed: true, restarted: false, wasRunning };
   }
 
   // ---------------------------------------------------------------- install / version change

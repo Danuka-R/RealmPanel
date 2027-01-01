@@ -14,6 +14,13 @@ const projectSchema = z.object({
   versionId: z.string().min(4).max(64).regex(/^[A-Za-z0-9_-]+$/, 'Invalid version id').optional().nullable(),
 });
 
+function syncNotice(action: string, sync: { changed: boolean; restarted: boolean; wasRunning: boolean }): string {
+  if (sync.restarted) return `${action}. The running server was restarted with the updated port bindings.`;
+  if (sync.changed) return `${action}. The updated port bindings will be applied the next time the server starts.`;
+  if (sync.wasRunning) return `${action}. Restart the server to apply the change.`;
+  return `${action}.`;
+}
+
 function safeAddonFilename(name: string): string {
   const base = path.basename(name).trim();
   if (base !== name && name !== base) throw badRequest('Invalid add-on file name');
@@ -132,19 +139,43 @@ export async function addonRoutes(app: FastifyInstance): Promise<void> {
     const server = requireServerPermission(ctx, req, 'server.addons.toggle');
     const body = parseBody(toggleSchema, req.body ?? {});
     const addon = await ctx.modrinth.toggleAddon(server, (req.params as { aid: string }).aid, body.enabled, actorOf(req));
-    return { addon };
+    const sync = await ctx.servers.syncAddonPorts(server.id);
+    return {
+      addon,
+      restarted: sync.restarted,
+      containerRefreshed: sync.changed,
+      wasRunning: sync.wasRunning,
+      restartRequired: sync.wasRunning && !sync.restarted,
+      notice: syncNotice(`${addon.project_title ?? addon.filename} ${addon.enabled === 1 ? 'enabled' : 'disabled'}`, sync),
+    };
   });
 
   app.post('/api/servers/:id/addons/:aid/update', async (req) => {
     const server = requireServerPermission(ctx, req, 'server.addons.update');
     const addon = await ctx.modrinth.updateAddon(server, (req.params as { aid: string }).aid, actorOf(req));
-    return { addon };
+    const sync = await ctx.servers.syncAddonPorts(server.id);
+    return {
+      addon,
+      restarted: sync.restarted,
+      containerRefreshed: sync.changed,
+      wasRunning: sync.wasRunning,
+      restartRequired: sync.wasRunning && !sync.restarted,
+      notice: syncNotice(`Updated ${addon.project_title ?? addon.filename} to version ${addon.version_number ?? 'latest'}`, sync),
+    };
   });
 
   app.delete('/api/servers/:id/addons/:aid', async (req) => {
     const server = requireServerPermission(ctx, req, 'server.addons.remove');
     await ctx.modrinth.deleteAddon(server, (req.params as { aid: string }).aid, actorOf(req));
-    return { ok: true };
+    const sync = await ctx.servers.syncAddonPorts(server.id);
+    return {
+      ok: true,
+      restarted: sync.restarted,
+      containerRefreshed: sync.changed,
+      wasRunning: sync.wasRunning,
+      restartRequired: sync.wasRunning && !sync.restarted,
+      notice: syncNotice('Removed add-on', sync),
+    };
   });
 
   // ---------------------------------------------------------------- Modrinth browser
@@ -172,11 +203,22 @@ export async function addonRoutes(app: FastifyInstance): Promise<void> {
     const body = parseBody(projectSchema, req.body);
     const resolved = await ctx.modrinth.resolveInstall(server, body.projectId, body.versionId ?? null);
     const installed = await ctx.modrinth.installResolved(server, resolved, actorOf(req));
+    const sync = await ctx.servers.syncAddonPorts(server.id);
+    const restartRequired = sync.wasRunning && !sync.restarted;
+    const notice = sync.restarted
+      ? `Installed ${installed.length} file${installed.length === 1 ? '' : 's'} — the running server was restarted with the updated port bindings.`
+      : sync.changed
+        ? `Installed ${installed.length} file${installed.length === 1 ? '' : 's'}. Updated port bindings will be applied the next time the server starts.`
+        : `Installed ${installed.length} file${installed.length === 1 ? '' : 's'}.${restartRequired ? ' Restart the server to load them.' : ''}`;
     reply.code(201);
     return {
       installed,
       resolved,
       addons: (await ctx.modrinth.listAddons(server, { checkUpdates: false })).addons,
+      restarted: sync.restarted,
+      containerRefreshed: sync.changed,
+      restartRequired,
+      notice,
     };
   });
 }

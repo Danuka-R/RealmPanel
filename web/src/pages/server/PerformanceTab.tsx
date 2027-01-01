@@ -14,7 +14,7 @@ function TpsChart({ samples }: { samples: TpsSample[] }) {
   if (pts.length < 2) {
     return (
       <div className="metric-chart metric-chart-empty">
-        <span className="muted small">Waiting for TPS samples — start the server and come back in a minute. Paper reports TPS in its log every few seconds.</span>
+        <span className="muted small">Waiting for TPS samples — start the server and come back in a minute. RealmPanel asks Paper for TPS and MSPT every few seconds.</span>
       </div>
     );
   }
@@ -96,8 +96,8 @@ export function PerformanceTab({ serverId }: { serverId: string }) {
               {!p.running && <Badge tone="slate">Server stopped</Badge>}
             </h2>
             <p className="card-subtitle">
-              TPS is how fast the game is ticking — 20 is perfect, below 15 players feel lag. MSPT is how many milliseconds one tick takes; under 50 ms keeps 20 TPS. Values are
-              read from the server log, so they appear once the server has been running for a few seconds.
+              TPS is how fast the game is ticking — 20 is perfect, below 15 players feel lag. MSPT is how many milliseconds one tick takes; under 50 ms keeps 20 TPS. RealmPanel
+              asks the running server for TPS and MSPT every few seconds, so values appear shortly after it starts.
             </p>
           </div>
           <Button size="sm" variant="outline" icon={<RefreshCw size={14} />} loading={res.loading} onClick={() => void res.reload()}>

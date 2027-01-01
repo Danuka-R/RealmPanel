@@ -477,6 +477,8 @@ describe('server tools: world templates, regenerate, export/import, clone, datap
     await waitForState(t.app, token, serverId, 'online');
     const cid = t.app.ctx.servers.getServerRow(serverId)!.container_id!;
     const rt = t.app.ctx.servers.getRuntime(serverId);
+    // Keep the automatic performance probe out of this exact-samples test.
+    rt.lastTpsProbeAt = Number.MAX_SAFE_INTEGER;
     t.runtime.joinPlayer(cid, 'Alexa');
     t.runtime.emitLog(cid, 'TPS from last 1m, 5m, 15m: 19.85, 20.0, 20.0');
     // Samples are throttled to at most one per second; skip the throttle for a deterministic test.
@@ -522,6 +524,187 @@ describe('server tools: world templates, regenerate, export/import, clone, datap
     await waitForState(t.app, token, serverId, 'offline');
     const stopped = (await req('GET', `/api/servers/${serverId}/performance`)).json();
     expect(stopped.running).toBe(false);
+  });
+
+  it('periodically probes Paper for TPS/MSPT without audit or console spam and parses real output formats', async () => {
+    expect((await power(t.app, token, serverId, 'start')).statusCode).toBe(200);
+    await waitForState(t.app, token, serverId, 'online');
+    const row = t.app.ctx.servers.getServerRow(serverId)!;
+    const cid = row.container_id!;
+    const rt = t.app.ctx.servers.getRuntime(serverId);
+    // Stop the post-start timer from racing the explicit probe below.
+    rt.lastTpsProbeAt = Number.MAX_SAFE_INTEGER;
+    t.app.ctx.db.prepare('DELETE FROM tps_samples WHERE server_id = ?').run(serverId);
+    rt.lastTpsSampleAt = 0;
+    rt.tps = null;
+    rt.mspt = null;
+
+    const auditBefore = (t.app.ctx.db.prepare('SELECT COUNT(*) AS c FROM audit_log').get() as { c: number }).c;
+    const consoleBefore = t.app.ctx.servers.getConsoleBuffer(serverId, 600).slice();
+    const sentBefore = t.runtime.sentCommands(cid).length;
+
+    // The automatic probe writes `tps` and `mspt` to the server console (no audit, no visible chatter).
+    expect(await t.app.ctx.servers.probePerformance(row, rt, true)).toBe(true);
+    expect(t.runtime.sentCommands(cid).slice(sentBefore)).toEqual(['tps', 'mspt']);
+    const auditAfter = (t.app.ctx.db.prepare('SELECT COUNT(*) AS c FROM audit_log').get() as { c: number }).c;
+    expect(auditAfter).toBe(auditBefore);
+    const consoleAfter = t.app.ctx.servers.getConsoleBuffer(serverId, 600);
+    expect(consoleAfter.slice(consoleBefore.length)).toEqual([]);
+    expect(consoleAfter.slice(consoleBefore.length).filter((l) => /TPS from last|MSPT from last/.test(l))).toEqual([]);
+
+    // Both replies are merged into a single sample, even though they arrive back-to-back.
+    const afterProbe = (await req('GET', `/api/servers/${serverId}/performance`)).json();
+    expect(afterProbe.samples).toHaveLength(1);
+    expect(afterProbe.samples[0]).toMatchObject({ tps: 20, mspt: 12.5 });
+    expect(afterProbe.latestTps).toBe(20);
+    expect(afterProbe.latestMspt).toBe(12.5);
+
+    // Real Paper/Docker output lines (ANSI + § colors, timestamp + thread prefixes, logger without slash).
+    rt.lastTpsProbeAt = Number.MAX_SAFE_INTEGER;
+    rt.lastTpsSampleAt = 0;
+    t.runtime.emitRawLog(cid, '\u001b[32m[13:01:02] [Server thread/INFO]: \u00a7aTPS from last 1m, 5m, 15m: 19.95, 20.0, 20.0\u001b[0m');
+    rt.lastTpsSampleAt = 0;
+    t.runtime.emitRawLog(cid, '[13:01:02] [Server thread/INFO]: \u00a7aMSPT from last 1m, 5m, 15m: 38.75, 31.0, 27.5');
+    rt.lastTpsSampleAt = 0;
+    t.runtime.emitRawLog(cid, '[13:01:03] [Server thread/INFO]: Server tick times (avg/min/max) from last 5s, 1m, 5m:');
+    rt.lastTpsSampleAt = 0;
+    t.runtime.emitRawLog(cid, '[13:01:03] [Server thread/INFO]: 1m: 41.25/30.0/55.5');
+    const parsed = (await req('GET', `/api/servers/${serverId}/performance`)).json();
+    expect(parsed.latestTps).toBe(19.95);
+    expect(parsed.latestMspt).toBe(41.25);
+    expect(parsed.samples.map((s: { tps: number | null; mspt: number | null }) => [s.tps, s.mspt])).toEqual([
+      [20, 12.5],
+      [19.95, 12.5],
+      [19.95, 38.75],
+      [19.95, 41.25],
+    ]);
+    // The manual reply above was not swallowed by the automatic-probe suppression.
+    expect(t.app.ctx.servers.getConsoleBuffer(serverId, 600).some((l) => /TPS from last 1m/.test(l))).toBe(true);
+
+    await power(t.app, token, serverId, 'stop');
+    await waitForState(t.app, token, serverId, 'offline');
+  });
+
+  it('publishes add-on ports on install, unpublishes them on remove/disable, and migrates an existing install on next start', async () => {
+    seedModrinth(t.upstream.state, {
+      id: 'bluemap',
+      title: 'BlueMap',
+      projectType: 'plugin',
+      loaders: ['paper', 'purpur', 'spigot', 'bukkit'],
+      versions: [{ id: 'bluemap-v1', versionNumber: '5.0.0', mc: ['1.21.11'] }],
+    });
+    seedModrinth(t.upstream.state, {
+      id: 'simple-voice-chat',
+      title: 'Simple Voice Chat',
+      projectType: 'plugin',
+      loaders: ['paper', 'purpur', 'spigot', 'bukkit'],
+      versions: [{ id: 'svc-v1', versionNumber: '2.5.0', mc: ['1.21.11'] }],
+    });
+
+    const id = (await createServer(t.app, token, { name: 'Ports Paper', type: 'paper', mcVersion: '1.21.11' })).id as string;
+    const dir = t.app.ctx.servers.serverDir(id);
+    const row0 = t.app.ctx.servers.getServerRow(id)!;
+    const infoOf = async (sid = id) => {
+      const row = t.app.ctx.servers.getServerRow(sid)!;
+      return row.container_id ? t.runtime.inspectContainer(row.container_id) : null;
+    };
+    const hasPort = async (hostPort: number, protocol: 'tcp' | 'udp', sid = id) => {
+      const info = await infoOf(sid);
+      return Boolean(info?.ports.some((p) => p.hostPort === hostPort && p.protocol === protocol));
+    };
+
+    const initial = await infoOf();
+    expect(initial!.ports).toEqual(
+      expect.arrayContaining([
+        { hostPort: row0.port, containerPort: 25565, protocol: 'tcp' },
+        { hostPort: row0.port, containerPort: 25565, protocol: 'udp' },
+      ]),
+    );
+    expect(await hasPort(8100, 'tcp')).toBe(false);
+
+    // Installing BlueMap while stopped refreshes the container; the port is published on the next start.
+    const stopped = await req('POST', `/api/servers/${id}/addons/bundles/bluemap/install`, {});
+    expect(stopped.statusCode, stopped.body).toBe(200);
+    expect(stopped.json()).toMatchObject({
+      ports: [{ port: 8100, protocol: 'tcp', note: 'BlueMap web map' }],
+      restarted: false,
+      containerRefreshed: true,
+      restartRequired: false,
+    });
+    expect(stopped.json().notice).toMatch(/next time the server starts/i);
+    expect(t.app.ctx.servers.getServerRow(id)!.container_id).toBeNull();
+    fs.writeFileSync(path.join(dir, 'port-test-marker.txt'), 'keep');
+
+    expect((await power(t.app, token, id, 'start')).statusCode).toBe(200);
+    await waitForState(t.app, token, id, 'online');
+    expect(await hasPort(8100, 'tcp')).toBe(true);
+    expect(fs.readFileSync(path.join(dir, 'port-test-marker.txt'), 'utf8')).toBe('keep');
+    const servedWithPorts = (await infoOf())!.id;
+
+    // Installing Voice Chat on the running server restarts it immediately with UDP 24454 published.
+    const live = await req('POST', `/api/servers/${id}/addons/bundles/voicechat/install`, {});
+    expect(live.statusCode, live.body).toBe(200);
+    expect(live.json()).toMatchObject({
+      ports: [{ port: 24454, protocol: 'udp', note: 'Simple Voice Chat' }],
+      restarted: true,
+      containerRefreshed: true,
+      restartRequired: false,
+    });
+    expect(live.json().notice).toMatch(/restarted/i);
+    expect(live.json().notice).toMatch(/UDP 24454/);
+    await waitForState(t.app, token, id, 'online');
+    expect((await infoOf())!.id).not.toBe(servedWithPorts);
+    expect(await hasPort(8100, 'tcp')).toBe(true);
+    expect(await hasPort(24454, 'udp')).toBe(true);
+    expect(fs.readFileSync(path.join(dir, 'port-test-marker.txt'), 'utf8')).toBe('keep');
+
+    // Removing BlueMap while running restarts the container and unpublishes TCP 8100.
+    const addons = (await req('GET', `/api/servers/${id}/addons?checkUpdates=0`)).json().addons as Array<{ id: string; project_id: string }>;
+    const bluemap = addons.find((a) => a.project_id === 'bluemap')!;
+    const beforeDelete = (await infoOf())!.id;
+    const deleted = await req('DELETE', `/api/servers/${id}/addons/${bluemap.id}`);
+    expect(deleted.statusCode, deleted.body).toBe(200);
+    expect(deleted.json()).toMatchObject({ ok: true, restarted: true, containerRefreshed: true });
+    expect(deleted.json().notice).toMatch(/restarted/i);
+    await waitForState(t.app, token, id, 'online');
+    expect((await infoOf())!.id).not.toBe(beforeDelete);
+    expect(await hasPort(8100, 'tcp')).toBe(false);
+    expect(await hasPort(24454, 'udp')).toBe(true);
+
+    // Disabling Voice Chat while running unpublishes UDP 24454 too.
+    const voice = addons.find((a) => a.project_id === 'simple-voice-chat')!;
+    const beforeToggle = (await infoOf())!.id;
+    const toggled = await req('POST', `/api/servers/${id}/addons/${voice.id}/toggle`, { enabled: false });
+    expect(toggled.statusCode, toggled.body).toBe(200);
+    expect(toggled.json()).toMatchObject({ restarted: true, containerRefreshed: true, restartRequired: false });
+    await waitForState(t.app, token, id, 'online');
+    expect((await infoOf())!.id).not.toBe(beforeToggle);
+    expect(await hasPort(24454, 'udp')).toBe(false);
+    await power(t.app, token, id, 'stop');
+    await waitForState(t.app, token, id, 'offline');
+
+    // Existing server with an add-on row from before this fix: its old container lacks the port.
+    // The next start recreates the container with the port without deleting the server or its files.
+    const legacyId = (await createServer(t.app, token, { name: 'Legacy Ports Paper', type: 'paper', mcVersion: '1.21.11' })).id as string;
+    const legacyDir = t.app.ctx.servers.serverDir(legacyId);
+    const legacyRow = t.app.ctx.servers.getServerRow(legacyId)!;
+    const oldContainerId = legacyRow.container_id!;
+    expect(await hasPort(8100, 'tcp', legacyId)).toBe(false);
+    fs.writeFileSync(path.join(legacyDir, 'legacy-marker.txt'), 'keep');
+    t.app.ctx.db
+      .prepare(
+        "INSERT INTO addons (id, server_id, project_id, project_title, project_slug, version_id, version_number, filename, source, enabled, installed_at) VALUES (?, ?, 'bluemap', 'BlueMap', 'bluemap', 'bluemap-v1', '5.0.0', 'bluemap-5.0.0.jar', 'modrinth', 1, ?)",
+      )
+      .run('legacy-bluemap', legacyId, new Date().toISOString());
+    expect((await power(t.app, token, legacyId, 'start')).statusCode).toBe(200);
+    await waitForState(t.app, token, legacyId, 'online');
+    const migratedRow = t.app.ctx.servers.getServerRow(legacyId)!;
+    expect(migratedRow).toBeTruthy();
+    expect(migratedRow.container_id).not.toBe(oldContainerId);
+    expect(await hasPort(8100, 'tcp', legacyId)).toBe(true);
+    expect(fs.readFileSync(path.join(legacyDir, 'legacy-marker.txt'), 'utf8')).toBe('keep');
+    await power(t.app, token, legacyId, 'stop');
+    await waitForState(t.app, token, legacyId, 'offline');
   });
 
   // ---------------------------------------------------------------- add-on safety & history

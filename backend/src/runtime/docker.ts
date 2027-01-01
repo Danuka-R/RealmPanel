@@ -28,6 +28,21 @@ function mapState(status: string | undefined): string {
 
 function toInfo(inspect: Docker.ContainerInspectInfo): ContainerInfo {
   const state = inspect.State || {};
+  const ports: ContainerInfo['ports'] = [];
+  const bindings = inspect.HostConfig?.PortBindings ?? {};
+  for (const [key, entries] of Object.entries(bindings)) {
+    const match = /^(\d+)\/(tcp|udp)$/i.exec(key);
+    if (!match) continue;
+    const containerPort = Number(match[1]);
+    const protocol = match[2]!.toLowerCase() as 'tcp' | 'udp';
+    const list = (Array.isArray(entries) ? entries : []) as Array<{ HostPort?: string }>;
+    for (const entry of list) {
+      const hostPort = Number(entry.HostPort);
+      if (Number.isInteger(hostPort) && hostPort > 0) {
+        ports.push({ hostPort, containerPort, protocol });
+      }
+    }
+  }
   return {
     id: inspect.Id,
     name: (inspect.Name || '').replace(/^\//, ''),
@@ -38,6 +53,7 @@ function toInfo(inspect: Docker.ContainerInspectInfo): ContainerInfo {
     finishedAt: state.FinishedAt && !state.FinishedAt.startsWith('0001-') ? state.FinishedAt : null,
     image: inspect.Config?.Image ?? null,
     labels: inspect.Config?.Labels ?? {},
+    ports,
   };
 }
 
@@ -207,6 +223,13 @@ export class DockerRuntime implements ContainerRuntime {
       finishedAt: null,
       image: c.Image ?? null,
       labels: c.Labels ?? {},
+      ports: (c.Ports ?? [])
+        .filter((p) => typeof p.PublicPort === 'number' && p.PublicPort > 0)
+        .map((p) => ({
+          hostPort: p.PublicPort!,
+          containerPort: p.PrivatePort ?? p.PublicPort!,
+          protocol: (p.Type === 'udp' ? 'udp' : 'tcp') as 'tcp' | 'udp',
+        })),
     }));
   }
 

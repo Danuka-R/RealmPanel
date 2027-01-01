@@ -485,16 +485,35 @@ export class ToolsService {
       const rows = await this.ctx.modrinth.installResolved(server, resolved, actor);
       installed.push({ projectId: project.projectId, title: project.title, version: rows[0]?.version_number ?? resolved.main.versionNumber, status: 'installed' });
     }
-    // New ports are published by Docker when the container is (re)created. If the server is stopped, refresh the container now.
-    const status = await this.ctx.servers.getStatus(server, { sample: false });
-    let restartRequired = false;
-    if (status.containerState === 'running' || status.state === 'starting') {
-      restartRequired = true;
-    } else if (bundle.ports.length) {
-      await this.ctx.servers.removeContainerForRecreate(server.id);
+    // Publish the bundle's ports immediately on a running container (restart), or refresh the
+    // stopped container so the next start picks up the new bindings without recreating the server.
+    const sync = await this.ctx.servers.syncAddonPorts(server.id);
+    const restartRequired = sync.wasRunning && !sync.restarted;
+    const newCount = installed.filter((i) => i.status === 'installed').length;
+    const portList = bundle.ports.map((p) => `${p.protocol.toUpperCase()} ${p.port}`).join(', ');
+    let notice: string;
+    if (sync.restarted) {
+      notice = `${bundle.name} installed — the running server was restarted${portList ? ` and ${portList} ${bundle.ports.length === 1 ? 'is' : 'are'} now published` : ''}.`;
+    } else if (bundle.ports.length && sync.changed) {
+      notice = `${bundle.name} installed. ${portList} will be published automatically the next time the server starts.`;
+    } else if (bundle.ports.length && restartRequired) {
+      notice = `${bundle.name} installed. Restart the server to load it and publish ${portList}.`;
+    } else if (newCount === 0) {
+      notice = `${bundle.name} is already installed.${restartRequired ? ' Restart the server to load its files.' : ''}`;
+    } else {
+      notice = `${bundle.name} installed.${restartRequired ? ' Restart the server to load the new files.' : ''}`;
     }
     this.ctx.audit.log({ user: actor?.user ?? null, action: 'server.bundle_install', server, details: `One-click add-on "${bundle.name}": ${installed.map((i) => `${i.title} (${i.status})`).join(', ')}`, ip: actor?.ip ?? null });
-    return { bundle: bundle.id, projects: installed, ports: bundle.ports, restartRequired };
+    return {
+      bundle: bundle.id,
+      projects: installed,
+      ports: bundle.ports,
+      restartRequired,
+      restarted: sync.restarted,
+      containerRefreshed: sync.changed,
+      portsPublished: sync.restarted && bundle.ports.length > 0,
+      notice,
+    };
   }
 
   // ---------------------------------------------------------------- performance (TPS / MSPT)
@@ -526,7 +545,16 @@ export class ToolsService {
     const now = this.ctx.now().getTime();
     if (tps !== null) rt.tps = tps;
     if (mspt !== null) rt.mspt = mspt;
-    if (now - rt.lastTpsSampleAt < 1000) return;
+    if (now - rt.lastTpsSampleAt < 1000) {
+      // TPS and MSPT replies arrive back-to-back from the same probe: merge them into one sample.
+      const last = this.ctx.db.prepare('SELECT id FROM tps_samples WHERE server_id = ? ORDER BY id DESC LIMIT 1').get(serverId) as { id: number } | undefined;
+      if (last) {
+        this.ctx.db
+          .prepare('UPDATE tps_samples SET tps = COALESCE(?, tps), mspt = COALESCE(?, mspt), players = COALESCE(?, players) WHERE id = ?')
+          .run(tps, mspt, players, last.id);
+      }
+      return;
+    }
     rt.lastTpsSampleAt = now;
     this.ctx.db.prepare('INSERT INTO tps_samples (server_id, tps, mspt, players, created_at) VALUES (?, ?, ?, ?, ?)').run(serverId, rt.tps, rt.mspt, players, nowIso(this.ctx.now()));
   }

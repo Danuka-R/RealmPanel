@@ -84,10 +84,15 @@ export function timestampForFile(d: Date = new Date()): string {
   return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}-${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}`;
 }
 
-/** Removes ANSI escape sequences and carriage returns from a log line. */
+/** Removes ANSI escape sequences, Minecraft § formatting codes and carriage returns from a log line. */
 export function cleanLogLine(line: string): string {
-  // eslint-disable-next-line no-control-regex
-  return line.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\r/g, '').replace(/\u0000/g, '');
+  return line
+    // eslint-disable-next-line no-control-regex
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u00a7[0-9a-fk-or]/gi, '')
+    .replace(/\r/g, '')
+    // eslint-disable-next-line no-control-regex
+    .replace(/\u0000/g, '');
 }
 
 export function fileExists(p: string): boolean {

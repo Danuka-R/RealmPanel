@@ -596,6 +596,10 @@ export interface AddonBundleInstallResult {
   projects: Array<{ projectId: string; title: string; version: string; status: 'installed' | 'already_installed' }>;
   ports: Array<{ port: number; protocol: string; note: string }>;
   restartRequired: boolean;
+  restarted?: boolean;
+  containerRefreshed?: boolean;
+  portsPublished?: boolean;
+  notice?: string;
 }
 
 export interface AddonSafetyEntry {

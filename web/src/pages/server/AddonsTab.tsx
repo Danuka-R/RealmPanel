@@ -114,9 +114,10 @@ export function AddonsTab({ server }: { server: Server }) {
       setBundleResult(r);
       const installed = r.projects.filter((p) => p.status === 'installed').length;
       toast.success(
-        installed > 0
-          ? `${bundle.name} installed (${installed} new file${installed === 1 ? '' : 's'}).${r.restartRequired ? ' Restart the server to load it.' : ''}`
-          : `${bundle.name} is already installed.`,
+        r.notice ??
+          (installed > 0
+            ? `${bundle.name} installed (${installed} new file${installed === 1 ? '' : 's'}).${r.restartRequired ? ' Restart the server to load it.' : ''}`
+            : `${bundle.name} is already installed.`),
       );
       refreshAll();
     } catch (err) {
@@ -129,9 +130,9 @@ export function AddonsTab({ server }: { server: Server }) {
   const toggleAddon = async (addon: Addon, nextEnabled: boolean) => {
     setBusyId(addon.id);
     try {
-      const r = await api.post<{ addon: Addon }>(`/api/servers/${server.id}/addons/${addon.id}/toggle`, { enabled: nextEnabled });
+      const r = await api.post<{ addon: Addon; notice?: string; restarted?: boolean }>(`/api/servers/${server.id}/addons/${addon.id}/toggle`, { enabled: nextEnabled });
       replaceAddon(r.addon);
-      toast.success(`${addonLabel(addon)} ${nextEnabled ? 'enabled' : 'disabled'}. Restart the server to apply.`);
+      toast.success(r.notice ?? `${addonLabel(addon)} ${nextEnabled ? 'enabled' : 'disabled'}. Restart the server to apply.`);
       void historyRes.reload({ quiet: true });
     } catch (err) {
       toast.error(errorMessage(err));
@@ -143,9 +144,9 @@ export function AddonsTab({ server }: { server: Server }) {
   const updateAddon = async (addon: Addon) => {
     setBusyId(addon.id);
     try {
-      const r = await api.post<{ addon: Addon }>(`/api/servers/${server.id}/addons/${addon.id}/update`);
+      const r = await api.post<{ addon: Addon; notice?: string; restarted?: boolean }>(`/api/servers/${server.id}/addons/${addon.id}/update`);
       replaceAddon(r.addon);
-      toast.success(`Updated ${addonLabel(addon)} to version ${r.addon.version_number ?? 'latest'}. Restart the server to apply.`);
+      toast.success(r.notice ?? `Updated ${addonLabel(addon)} to version ${r.addon.version_number ?? 'latest'}. Restart the server to apply.`);
       void safetyRes.reload({ quiet: true });
       void historyRes.reload({ quiet: true });
     } catch (err) {
@@ -165,9 +166,9 @@ export function AddonsTab({ server }: { server: Server }) {
     if (!ok) return;
     setBusyId(addon.id);
     try {
-      await api.delete(`/api/servers/${server.id}/addons/${addon.id}`);
+      const r = await api.delete<{ ok: boolean; notice?: string; restarted?: boolean }>(`/api/servers/${server.id}/addons/${addon.id}`);
       res.setData((cur) => (cur ? { ...cur, addons: cur.addons.filter((a) => a.id !== addon.id) } : cur));
-      toast.success(`Deleted ${addon.filename}`);
+      toast.success(r.notice ? `Deleted ${addon.filename}. ${r.notice}` : `Deleted ${addon.filename}`);
       refreshAll();
     } catch (err) {
       toast.error(errorMessage(err));
@@ -363,7 +364,7 @@ export function AddonsTab({ server }: { server: Server }) {
           {bundleResult && (
             <Notice kind="success">
               <div className="stack" style={{ gap: 6 }}>
-                <strong>Add-on install finished.</strong>
+                <strong>{bundleResult.notice ?? 'Add-on install finished.'}</strong>
                 <ul style={{ margin: 0, paddingLeft: 18 }}>
                   {bundleResult.projects.map((p) => (
                     <li key={p.projectId}>
@@ -376,7 +377,7 @@ export function AddonsTab({ server }: { server: Server }) {
                     Ports: {bundleResult.ports.map((p) => `${p.port}/${p.protocol} — ${p.note}`).join('; ')}
                   </span>
                 )}
-                {bundleResult.restartRequired && <span className="small">Restart the server so the new {noun}s load.</span>}
+                {bundleResult.restartRequired && <span className="small">Restart the server so the new {noun}s load and the ports are published.</span>}
               </div>
             </Notice>
           )}

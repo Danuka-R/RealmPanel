@@ -504,4 +504,69 @@ describe('player lists: whitelist, ops, bans, mutes, history, import/export, sha
     expect((await req('POST', `/api/servers/${serverId}/players/whitelist`, { player: 'OfflineAdd' })).statusCode).toBe(201);
     expect((await req('POST', `/api/servers/${serverId}/players/kick`, { player: 'OfflineAdd' })).statusCode).toBe(409);
   }, 90_000);
+
+  it('tracks online players from real Paper console lines (including panel-prefixed logs) and kicks/bans/mutes them', async () => {
+    expect((await req('PUT', `/api/servers/${serverId}/security`, { antiBotEnabled: false, antiBotWhitelistOnly: false, antiBotMinPlaytimeSec: 0 })).statusCode).toBe(200);
+    expect((await power(t.app, token, serverId, 'start')).statusCode).toBe(200);
+    await waitForState(t.app, token, serverId, 'online');
+    const cid = () => t.app.ctx.servers.getServerRow(serverId)!.container_id!;
+    const logs = () => t.app.ctx.servers.getConsoleBuffer(serverId, 500);
+    const raw = (line: string) => t.runtime.emitRawLog(cid(), line);
+
+    // Real Paper join lines, once with a leading panel/timestamp prefix and once plain.
+    raw('[13:00:01] [Server thread/INFO]: PaperAlex joined the game');
+    raw('[RealmPanel] [2026-12-31T13:00:02.000Z] [13:00:02] [Server thread/INFO]: PaperSteve joined the game');
+    await waitFor(async () => {
+      const on = (await manage()).online as string[];
+      return on.includes('PaperAlex') && on.includes('PaperSteve') && on.length === 2;
+    });
+
+    // Real Paper `list` output with ANSI colors and the panel prefix.
+    raw('\u001b[32m[13:00:03] [Server thread/INFO]: There are 2 of a max of 20 players online: PaperAlex, PaperSteve\u001b[0m');
+    await waitFor(async () => {
+      const on = (await manage()).online as string[];
+      return on.length === 2 && on.includes('PaperAlex') && on.includes('PaperSteve');
+    });
+
+    // Real Paper chat line from a muted player triggers the mute reminder.
+    expect((await req('POST', `/api/servers/${serverId}/players/mute`, { player: 'PaperAlex', reason: 'Spam', durationMinutes: 10 })).statusCode).toBe(200);
+    raw('[13:00:04] [Async Chat Thread - #0/INFO]: <PaperAlex> hello there');
+    await waitFor(() => logs().some((l) => l.includes('Executed command: tell PaperAlex You are muted: Spam.')));
+
+    // Real Paper leave line removes the player.
+    raw('[13:00:05] [Server thread/INFO]: PaperAlex left the game');
+    await waitFor(async () => !(await manage()).online.includes('PaperAlex'));
+
+    // Real Paper `list` with zero players clears the online set too.
+    raw('[13:00:06] [Server thread/INFO]: There are 0 of a max of 20 players online:');
+    await waitFor(async () => (await manage()).online.length === 0);
+
+    // Bring both back via `list`, then exercise kick / mute / ban on the parsed online players.
+    raw('[13:00:07] [Server thread/INFO]: There are 2 of a max of 20 players online: PaperAlex, PaperSteve');
+    await waitFor(async () => (await manage()).online.length === 2);
+    // Sync the fake server's own player set so its kick/ban commands emit leave lines.
+    t.runtime.joinPlayer(cid(), 'PaperAlex');
+    t.runtime.joinPlayer(cid(), 'PaperSteve');
+    const kick = await req('POST', `/api/servers/${serverId}/players/kick`, { player: 'PaperAlex', reason: 'AFK' });
+    expect(kick.statusCode, kick.body).toBe(200);
+    expect(kick.json()).toEqual({ ok: true, command: 'kick PaperAlex AFK' });
+    await waitFor(async () => !(await manage()).online.includes('PaperAlex'));
+    const mute = await req('POST', `/api/servers/${serverId}/players/mute`, { player: 'PaperSteve', reason: 'Spam', durationMinutes: 5 });
+    expect(mute.statusCode, mute.body).toBe(200);
+    await waitFor(() => logs().some((l) => l.includes('Executed command: tell PaperSteve You are muted: Spam')));
+
+    // A fresh join line brings PaperSteve back for the ban flow.
+    raw('[13:00:08] [Server thread/INFO]: PaperSteve left the game');
+    raw('[13:00:09] [Server thread/INFO]: PaperSteve joined the game');
+    await waitFor(async () => (await manage()).online.includes('PaperSteve'));
+    t.runtime.joinPlayer(cid(), 'PaperSteve');
+    const ban = await req('POST', `/api/servers/${serverId}/players/ban`, { player: 'PaperSteve', reason: 'Cheating', durationMinutes: 10 });
+    expect(ban.statusCode, ban.body).toBe(201);
+    await waitFor(() => logs().some((l) => l.includes('Banned PaperSteve: Banned by an operator')));
+    await waitFor(async () => !(await manage()).online.includes('PaperSteve'));
+    expect((await req('POST', `/api/servers/${serverId}/players/unban`, { player: 'PaperSteve' })).statusCode).toBe(200);
+
+    await power(t.app, token, serverId, 'stop');
+    await waitForState(t.app, token, serverId, 'offline');
+  }, 90_000);
 });

@@ -35,6 +35,8 @@ export interface ContainerInfo {
   finishedAt: string | null;
   image: string | null;
   labels: Record<string, string>;
+  /** Published host/container port bindings of this container (used to detect stale add-on ports). */
+  ports: PortMapping[];
 }
 
 export interface ContainerStats {
