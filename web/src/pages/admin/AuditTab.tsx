@@ -20,6 +20,7 @@ const GROUP_LABELS: Record<string, string> = {
   player: 'Player lists',
   role: 'Roles & permissions',
   security: 'Security & updates',
+  system: 'VPS & swap',
 };
 
 type Tone = 'slate' | 'teal' | 'green' | 'amber' | 'red' | 'blue';

@@ -3,8 +3,9 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { APP_VERSION } from '../config.js';
 import { HttpError, badRequest, conflict } from '../errors.js';
+import { isPanelAdminRole } from '../permissions.js';
 import { AUDIT_ACTION_GROUPS } from '../services/audit.js';
-import { clientIp, currentUser, originOf, parseBody, requirePermission } from './helpers.js';
+import { clientIp, currentUser, originOf, parseBody, requireOwnerOrAdmin, requirePermission } from './helpers.js';
 
 const settingsSchema = z.object({
   panelPort: z.coerce.number().int('Port must be a whole number').min(1024, 'Port must be between 1024 and 65535').max(65535, 'Port must be between 1024 and 65535').optional(),
@@ -15,6 +16,11 @@ const driveConfigSchema = z.object({
   clientId: z.string().trim().min(10, 'Client ID is too short').max(250),
   clientSecret: z.string().max(300).optional(),
   clearClientSecret: z.boolean().optional(),
+});
+
+const swapAddSchema = z.object({
+  sizeMb: z.coerce.number().int('Swap size must be a whole number of megabytes').min(256, 'Swap size must be at least 256 MB').max(65536, 'Swap size must be at most 65536 MB (64 GB)'),
+  confirmReplace: z.boolean().optional(),
 });
 
 function isPortListeningFree(port: number): Promise<boolean> {
@@ -142,8 +148,47 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
   // ---------------------------------------------------------------- VPS stats
 
   app.get('/api/system/stats', async (req) => {
-    requirePermission(req, 'panel.settings');
-    return await ctx.systemStats();
+    const actor = requirePermission(req, 'panel.settings');
+    const stats = await ctx.systemStats();
+    const ownerAdminOnly = isPanelAdminRole(actor.role);
+    const systemOpsEnabled = ctx.security.canExecSystem();
+    return {
+      ...stats,
+      swap: {
+        ...stats.swap,
+        ownerAdminOnly,
+        systemOpsEnabled,
+        canManage: ownerAdminOnly && systemOpsEnabled,
+      },
+    };
+  });
+
+  // Swap management (Owner/Admin only, applied through the privileged helper script).
+  app.post('/api/system/swap', async (req) => {
+    const actor = requireOwnerOrAdmin(req);
+    const body = parseBody(swapAddSchema, req.body);
+    const result = await ctx.security.addSwap({ sizeMb: body.sizeMb, confirmReplace: body.confirmReplace === true });
+    ctx.audit.log({
+      user: actor,
+      action: 'system.swap_add',
+      details: `Added ${body.sizeMb} MB swap file at /swapfile${body.confirmReplace ? ' (replaced existing swap file)' : ''}`,
+      ip: clientIp(req),
+    });
+    return result;
+  });
+
+  app.delete('/api/system/swap', async (req) => {
+    const actor = requireOwnerOrAdmin(req);
+    const before = await ctx.systemStats();
+    const result = await ctx.security.removeSwap();
+    const removedMb = result.removedMb ?? before.swap.swapfile.sizeMb ?? before.swap.totalMb;
+    ctx.audit.log({
+      user: actor,
+      action: 'system.swap_remove',
+      details: removedMb > 0 ? `Removed swap file /swapfile (${Math.round(removedMb)} MB)` : 'Removed the RealmPanel swap file /swapfile',
+      ip: clientIp(req),
+    });
+    return result;
   });
 
   // ---------------------------------------------------------------- audit log

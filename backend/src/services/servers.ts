@@ -73,6 +73,36 @@ const LOG_TAIL_ON_ATTACH = 200;
 const PERFORMANCE_PROBE_INTERVAL_MS = 10_000;
 /** How long the automatic probe response is expected and kept out of the visible console. */
 const PERFORMANCE_PROBE_WINDOW_MS = 5000;
+/** How often the panel asks a running server for `list` to reconcile online players. */
+const PLAYER_LIST_PROBE_INTERVAL_MS = 30_000;
+/** How long the automatic `list` reply is expected and kept out of the visible console. */
+const PLAYER_LIST_PROBE_WINDOW_MS = 5000;
+
+/** Finds a tracked online player using Minecraft's case-insensitive name matching. */
+function findTrackedPlayer(players: Set<string>, name: string): string | null {
+  const wanted = name.toLowerCase();
+  for (const tracked of players) {
+    if (tracked.toLowerCase() === wanted) return tracked;
+  }
+  return null;
+}
+
+/** Extracts the player name from a Paper/Vanilla/plugin/AuthMe leave/disconnect line. */
+export function parseLeaveLine(line: string): string | null {
+  const clean = cleanLogLine(line).trim();
+  if (!clean) return null;
+  const patterns = [
+    /(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]{1,16})\s+left the game\b/i,
+    /(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]{1,16})\s+lost connection\b/i,
+    /(?:^|[^A-Za-z0-9_])\[-\]\s*([A-Za-z0-9_]{1,16})(?![A-Za-z0-9_])/i,
+    /\[AuthMe\]\s+(?:Player\s+)?([A-Za-z0-9_]{1,16})\s+(?:logged out|logged off|disconnected|left)\b/i,
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(clean);
+    if (match?.[1]) return match[1];
+  }
+  return null;
+}
 
 /** Extracts TPS/MSPT values from Paper's `/tps` and `/mspt` console output (including § colors and log prefixes). */
 export function parsePerformanceLine(line: string): { tps: number | null; mspt: number | null } {
@@ -190,9 +220,12 @@ interface ServerRuntime {
   lastTpsSampleAt: number;
   /** Last time the automatic `tps`/`mspt` probe was written to the console. */
   lastTpsProbeAt: number;
+  /** Last time the automatic `list` probe was written to the console. */
+  lastPlayerProbeAt: number;
   /** Deadlines until which automatic probe responses are kept out of the visible console. */
   autoTpsProbeUntil: number;
   autoMsptProbeUntil: number;
+  autoListProbeUntil: number;
   /** Pending Paper tick-times header so its continuation values line can be parsed into MSPT. */
   pendingTickTimes: { labels: string[]; at: number } | null;
   /** Pending first-probe timer scheduled right after the server reports Done. */
@@ -242,8 +275,10 @@ export function createEmptyRuntime(): ServerRuntime {
     mspt: null,
     lastTpsSampleAt: 0,
     lastTpsProbeAt: 0,
+    lastPlayerProbeAt: 0,
     autoTpsProbeUntil: 0,
     autoMsptProbeUntil: 0,
+    autoListProbeUntil: 0,
     pendingTickTimes: null,
     probeTimer: null,
     crashRestarts: [],
@@ -357,7 +392,10 @@ export class ServerManager {
           const synced = await this.syncAddonPorts(server.id);
           if (synced.restarted) continue;
           await this.sampleStats(server, rt);
-          if (status.state === 'online') await this.probePerformance(server, rt);
+          if (status.state === 'online') {
+            await this.probePerformance(server, rt);
+            await this.probePlayerList(server, rt);
+          }
         }
       } catch (err) {
         this.ctx.log?.warn?.({ err, serverId: server.id }, 'Failed to reconcile server');
@@ -736,6 +774,31 @@ export class ServerManager {
     }
   }
 
+  /**
+   * Periodically asks the server for `/list` so online players self-correct even if a leave line
+   * was missed. The reply is parsed normally but kept out of the visible console.
+   */
+  async probePlayerList(server: ServerRow, rt = this.getRuntime(server.id), force = false): Promise<boolean> {
+    if (rt.shuttingDown || !server.container_id) return false;
+    const now = Date.now();
+    if (!force && now - rt.lastPlayerProbeAt < PLAYER_LIST_PROBE_INTERVAL_MS) return false;
+    if (rt.phase !== 'online') return false;
+    const status = await this.getStatus(server, { sample: false });
+    if (status.containerState !== 'running') return false;
+    if (!rt.attachStream) await this.openAttach(server, rt);
+    if (!rt.attachStream) return false;
+    rt.lastPlayerProbeAt = now;
+    rt.autoListProbeUntil = now + PLAYER_LIST_PROBE_WINDOW_MS;
+    try {
+      rt.attachStream.write('list\n');
+      return true;
+    } catch (err) {
+      rt.autoListProbeUntil = 0;
+      this.ctx.log?.warn?.({ err, serverId: server.id }, 'Could not request player list from the server');
+      return false;
+    }
+  }
+
   private ingestLine(serverId: string, rawLine: string): void {
     const rt = this.runtimes.get(serverId);
     if (!rt) return;
@@ -763,15 +826,21 @@ export class ServerManager {
     } else if (rt.pendingTickTimes && (parsedPerf.mspt !== null || tickValues !== null)) {
       rt.pendingTickTimes = null;
     }
-    // Automatic TPS/MSPT probe replies are parsed into metrics but kept out of the visible console.
+    // Automatic TPS/MSPT/list probe replies are parsed but kept out of the visible console.
     const isTpsReply = parsedPerf.tps !== null;
     const isMsptReply = parsedPerf.mspt !== null || tickHeader !== null || tickValues !== null;
+    const listMatch =
+      /There are\s+(\d+)\s*(?:(?:of a max|out of (?:a )?max(?:imum)?|of max)(?:\s+of)?|\/)\s*(\d+)\s*players online[:.]?\s*(.*)$/i.exec(
+        line,
+      );
     const hideAutoTps = isTpsReply && rt.autoTpsProbeUntil >= now;
     const hideAutoMspt = isMsptReply && rt.autoMsptProbeUntil >= now;
+    const hideAutoList = Boolean(listMatch) && rt.autoListProbeUntil >= now;
     if (hideAutoTps) rt.autoTpsProbeUntil = 0;
     // Keep the MSPT window open across the header line until the values line has been seen.
     if (hideAutoMspt && parsedPerf.mspt !== null) rt.autoMsptProbeUntil = 0;
-    if (!hideAutoTps && !hideAutoMspt) this.pushLog(serverId, line);
+    if (hideAutoList) rt.autoListProbeUntil = 0;
+    if (!hideAutoTps && !hideAutoMspt && !hideAutoList) this.pushLog(serverId, line);
     const server = this.getServerRow(serverId);
     let changed = false;
 
@@ -785,6 +854,8 @@ export class ServerManager {
       }
       // Ask for the first automatic TPS/MSPT sample shortly after Paper is ready.
       rt.lastTpsProbeAt = 0;
+      rt.lastPlayerProbeAt = Date.now();
+      rt.autoListProbeUntil = 0;
       if (rt.probeTimer) clearTimeout(rt.probeTimer);
       rt.probeTimer = setTimeout(() => {
         rt.probeTimer = null;
@@ -820,67 +891,67 @@ export class ServerManager {
       /\[AuthMe\]\s+([A-Za-z0-9_]{1,16})\s+logged in\b/i.exec(line);
     if (joinMatch) {
       const player = joinMatch[1]!;
-      if (!rt.players.has(player)) {
+      const alreadyOnline = findTrackedPlayer(rt.players, player);
+      if (!alreadyOnline) {
         rt.players.add(player);
+        rt.joinTimes.set(player.toLowerCase(), now);
         changed = true;
-      }
-      rt.joinTimes.set(player.toLowerCase(), now);
-      if (server) {
-        this.ctx.players.recordHistory(serverId, player, 'join', `Joined the game (${rt.players.size}/${server.max_players} online)`);
-        if (server.alert_join === 1) {
-          void this.ctx.alerts.serverAlert(serverId, 'join', {
-            title: 'Player joined',
-            description: `**${player}** joined **${server.name}** (${rt.players.size}/${server.max_players} online).`,
-            color: 0x14b8a6,
-          });
-        }
-        // Shared blacklist: kick immediately.
-        const blocked = this.ctx.players.blacklistMatch(server, player);
-        if (blocked) {
-          this.ctx.players.recordHistory(serverId, player, 'blacklist_kick', `Blocked by shared blacklist${blocked.reason ? `: ${blocked.reason}` : ''}`);
-          this.ctx.security.recordSecurityEvent('blacklist_kick', `${player} tried to join "${server.name}" but is on the shared blacklist`, null, null, false);
-          void this.systemCommand(server, `kick ${player} You are on the server blacklist.`);
-        } else if (server.lockdown_mode === 1) {
-          this.ctx.players.recordHistory(serverId, player, 'lockdown_kick', 'Server is in lockdown mode');
-          void this.systemCommand(server, `kick ${player} This server is temporarily in lockdown.`);
-        } else if (server.anti_bot_enabled === 1 && server.anti_bot_whitelist_only === 1 && !this.ctx.players.whitelist(server).some((e) => e.name.toLowerCase() === player.toLowerCase())) {
-          this.ctx.players.recordHistory(serverId, player, 'antibot_kick', 'Not on the whitelist (anti-bot whitelist-only mode)');
-          this.ctx.security.recordSecurityEvent('antibot_kick', `Non-whitelisted player ${player} kicked from "${server.name}" (anti-bot whitelist-only mode)`, null, null, false);
-          void this.systemCommand(server, `kick ${player} This server is in whitelist-only anti-bot mode.`);
-        } else if (server.anti_bot_enabled === 1) {
-          // Sliding 1-minute window of joins.
-          rt.recentJoins = rt.recentJoins.filter((t) => now - t < 60_000);
-          rt.recentJoins.push(now);
-          const limit = Math.max(1, server.anti_bot_max_joins_per_minute || 8);
-          if (rt.recentJoins.length > limit) {
-            this.ctx.players.recordHistory(serverId, player, 'antibot_kick', `Join rate limit exceeded (${rt.recentJoins.length} joins in the last minute)`);
-            this.ctx.security.recordSecurityEvent('antibot_kick', `Join-rate limit exceeded on "${server.name}" by ${player} (${rt.recentJoins.length} joins/min)`, null, null, false);
-            void this.systemCommand(server, `kick ${player} Too many connections, please wait a minute and try again.`);
+        if (server) {
+          this.ctx.players.recordHistory(serverId, player, 'join', `Joined the game (${rt.players.size}/${server.max_players} online)`);
+          if (server.alert_join === 1) {
+            void this.ctx.alerts.serverAlert(serverId, 'join', {
+              title: 'Player joined',
+              description: `**${player}** joined **${server.name}** (${rt.players.size}/${server.max_players} online).`,
+              color: 0x14b8a6,
+            });
+          }
+          // Shared blacklist: kick immediately.
+          const blocked = this.ctx.players.blacklistMatch(server, player);
+          if (blocked) {
+            this.ctx.players.recordHistory(serverId, player, 'blacklist_kick', `Blocked by shared blacklist${blocked.reason ? `: ${blocked.reason}` : ''}`);
+            this.ctx.security.recordSecurityEvent('blacklist_kick', `${player} tried to join "${server.name}" but is on the shared blacklist`, null, null, false);
+            void this.systemCommand(server, `kick ${player} You are on the server blacklist.`);
+          } else if (server.lockdown_mode === 1) {
+            this.ctx.players.recordHistory(serverId, player, 'lockdown_kick', 'Server is in lockdown mode');
+            void this.systemCommand(server, `kick ${player} This server is temporarily in lockdown.`);
+          } else if (server.anti_bot_enabled === 1 && server.anti_bot_whitelist_only === 1 && !this.ctx.players.whitelist(server).some((e) => e.name.toLowerCase() === player.toLowerCase())) {
+            this.ctx.players.recordHistory(serverId, player, 'antibot_kick', 'Not on the whitelist (anti-bot whitelist-only mode)');
+            this.ctx.security.recordSecurityEvent('antibot_kick', `Non-whitelisted player ${player} kicked from "${server.name}" (anti-bot whitelist-only mode)`, null, null, false);
+            void this.systemCommand(server, `kick ${player} This server is in whitelist-only anti-bot mode.`);
+          } else if (server.anti_bot_enabled === 1) {
+            // Sliding 1-minute window of joins.
+            rt.recentJoins = rt.recentJoins.filter((t) => now - t < 60_000);
+            rt.recentJoins.push(now);
+            const limit = Math.max(1, server.anti_bot_max_joins_per_minute || 8);
+            if (rt.recentJoins.length > limit) {
+              this.ctx.players.recordHistory(serverId, player, 'antibot_kick', `Join rate limit exceeded (${rt.recentJoins.length} joins in the last minute)`);
+              this.ctx.security.recordSecurityEvent('antibot_kick', `Join-rate limit exceeded on "${server.name}" by ${player} (${rt.recentJoins.length} joins/min)`, null, null, false);
+              void this.systemCommand(server, `kick ${player} Too many connections, please wait a minute and try again.`);
+            }
           }
         }
       }
     }
-    const leaveMatch = /(?:^|[^A-Za-z0-9_])([A-Za-z0-9_]{1,16})\s+left the game\b/i.exec(line);
-    if (leaveMatch) {
-      const player = leaveMatch[1]!;
-      if (rt.players.delete(player)) changed = true;
-      if (server) {
-        const joinedAt = rt.joinTimes.get(player.toLowerCase());
-        const minPlay = server.anti_bot_min_playtime_sec || 0;
-        let detail = 'Left the game';
-        if (joinedAt !== undefined && server.anti_bot_enabled === 1 && minPlay > 0 && Date.now() - joinedAt < minPlay * 1000) {
-          const seconds = Math.round((Date.now() - joinedAt) / 1000);
-          detail = `Left after only ${seconds}s (minimum playtime check: ${minPlay}s)`;
-          this.ctx.security.recordSecurityEvent('antibot_quick_leave', `${player} left "${server.name}" after ${seconds}s (anti-bot minimum is ${minPlay}s)`, null, null, false);
+    const leaveName = parseLeaveLine(line);
+    if (leaveName) {
+      const tracked = findTrackedPlayer(rt.players, leaveName);
+      if (tracked) {
+        rt.players.delete(tracked);
+        changed = true;
+        if (server) {
+          const joinedAt = rt.joinTimes.get(tracked.toLowerCase());
+          const minPlay = server.anti_bot_min_playtime_sec || 0;
+          let detail = 'Left the game';
+          if (joinedAt !== undefined && server.anti_bot_enabled === 1 && minPlay > 0 && Date.now() - joinedAt < minPlay * 1000) {
+            const seconds = Math.round((Date.now() - joinedAt) / 1000);
+            detail = `Left after only ${seconds}s (minimum playtime check: ${minPlay}s)`;
+            this.ctx.security.recordSecurityEvent('antibot_quick_leave', `${tracked} left "${server.name}" after ${seconds}s (anti-bot minimum is ${minPlay}s)`, null, null, false);
+          }
+          rt.joinTimes.delete(tracked.toLowerCase());
+          this.ctx.players.recordHistory(serverId, tracked, 'leave', detail);
         }
-        rt.joinTimes.delete(player.toLowerCase());
-        this.ctx.players.recordHistory(serverId, player, 'leave', detail);
       }
     }
-    const listMatch =
-      /There are\s+(\d+)\s*(?:(?:of a max|out of (?:a )?max(?:imum)?|of max)(?:\s+of)?|\/)\s*(\d+)\s*players online[:.]?\s*(.*)$/i.exec(
-        line,
-      );
     if (listMatch) {
       const names: string[] = [];
       for (const part of listMatch[3]!.split(',')) {
@@ -891,10 +962,13 @@ export class ServerManager {
           .split(/\s+/)
           .filter(Boolean);
         const name = tokens.find((t) => /^[A-Za-z0-9_]{1,16}$/.test(t));
-        if (name && !names.includes(name)) names.push(name);
+        if (name && !names.some((n) => n.toLowerCase() === name.toLowerCase())) names.push(name);
       }
       const before = [...rt.players].join(',');
       if (names.join(',') !== before) {
+        for (const old of rt.players) {
+          if (!names.some((n) => n.toLowerCase() === old.toLowerCase())) rt.joinTimes.delete(old.toLowerCase());
+        }
         rt.players = new Set(names);
         changed = true;
       }
@@ -972,8 +1046,10 @@ export class ServerManager {
     rt.intendedStop = false;
     rt.lastInspect = 0;
     rt.lastTpsProbeAt = 0;
+    rt.lastPlayerProbeAt = Date.now();
     rt.autoTpsProbeUntil = 0;
     rt.autoMsptProbeUntil = 0;
+    rt.autoListProbeUntil = 0;
     rt.pendingTickTimes = null;
     const info = await this.ctx.runtime.inspectContainer(server.container_id!);
     rt.lastRestartCount = info?.restartCount ?? 0;
@@ -1016,6 +1092,7 @@ export class ServerManager {
     }
     rt.autoTpsProbeUntil = 0;
     rt.autoMsptProbeUntil = 0;
+    rt.autoListProbeUntil = 0;
     rt.pendingTickTimes = null;
     rt.phase = 'stopping';
     this.emitStatus(server, rt);

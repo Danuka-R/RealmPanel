@@ -2498,6 +2498,10 @@ svg {
 .stat-value-sub { font-size: 0.88rem; font-weight: 550; color: var(--muted); letter-spacing: 0; }
 .stat-foot { line-height: 1.45; min-width: 0; }
 
+/* Swap management */
+.swap-choice-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.swap-info-list { margin: 0; padding-left: 18px; display: grid; gap: 6px; color: var(--text-2); font-size: 0.89rem; line-height: 1.5; }
+
 /* Console */
 .conn-badge {
   display: inline-flex;

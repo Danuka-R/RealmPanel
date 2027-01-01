@@ -409,6 +409,21 @@ export interface DriveStatus {
   scope: string;
 }
 
+export interface SwapStats {
+  totalMb: number;
+  usedMb: number;
+  freeMb: number;
+  percent: number;
+  canManage: boolean;
+  systemOpsEnabled: boolean;
+  ownerAdminOnly: boolean;
+  swapfile: {
+    exists: boolean;
+    sizeMb: number | null;
+    active: boolean;
+  };
+}
+
 export interface SystemStats {
   cpuPercent: number;
   cpuCount: number;
@@ -420,6 +435,7 @@ export interface SystemStats {
   diskUsedGb: number;
   diskFreeGb: number;
   diskUsePercent: number;
+  swap: SwapStats;
   uptimeSeconds: number;
   hostname: string;
   platform: string;
@@ -428,6 +444,18 @@ export interface SystemStats {
   panelVersion: string;
   dataDir: string;
   docker: { ok: boolean; version: string | null; runtime: string };
+}
+
+export interface SwapAddResult {
+  ok: boolean;
+  sizeMb: number;
+  output?: string;
+}
+
+export interface SwapRemoveResult {
+  ok: boolean;
+  removedMb: number | null;
+  output?: string;
 }
 
 export interface ServerCreateInput {

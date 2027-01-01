@@ -439,6 +439,16 @@ const systemStats: SystemStats = {
   diskUsedGb: 22.5,
   diskFreeGb: 57.5,
   diskUsePercent: 28.1,
+  swap: {
+    totalMb: 2048,
+    usedMb: 512,
+    freeMb: 1536,
+    percent: 25,
+    canManage: true,
+    systemOpsEnabled: true,
+    ownerAdminOnly: true,
+    swapfile: { exists: true, sizeMb: 2048, active: true },
+  },
   uptimeSeconds: 345600,
   hostname: 'realmpanel-vps',
   platform: 'linux',
@@ -526,6 +536,7 @@ function json(body: unknown, status = 200): Response {
 export interface MockApiOptions {
   needsSetup?: boolean;
   onUnmatched?: (path: string) => void;
+  systemStats?: Partial<SystemStats>;
 }
 
 /** A realistic fetch mock covering every API endpoint used by the app on mount. */
@@ -580,7 +591,7 @@ export function createFetchMock(options: MockApiOptions = {}) {
       return json(driveStatus);
     }
     if (path === '/api/system/stats') {
-      return json(systemStats);
+      return json({ ...systemStats, ...options.systemStats });
     }
     if (path === '/api/security/fail2ban') {
       return json({ enabled: true, maxRetries: 5, bantimeMin: 15, windowMinutes: 15 });

@@ -5,7 +5,7 @@ import type { AppContext } from '../context.js';
 import type { BackupActor } from '../services/backups.js';
 import type { ServerRow, ServerStatus, UserRow } from '../types.js';
 import { TYPE_LABELS, versionDisplay } from '../minecraft/versions.js';
-import type { Permission } from '../permissions.js';
+import { isPanelAdminRole, type Permission } from '../permissions.js';
 
 export function clientIp(req: FastifyRequest): string {
   return (req.ip || req.socket.remoteAddress || 'unknown').replace(/^::ffff:/, '');
@@ -54,6 +54,15 @@ export function requireAdmin(req: FastifyRequest): UserRow {
   const ctx = req.server.ctx;
   if (!ctx.roles.isPanelAdmin(user)) {
     throw forbidden('Administrator access is required', 'PERMISSION_DENIED');
+  }
+  return user;
+}
+
+/** Strictly Owner or Admin (custom roles with panel permissions are refused). */
+export function requireOwnerOrAdmin(req: FastifyRequest): UserRow {
+  const user = currentUser(req);
+  if (!isPanelAdminRole(user.role)) {
+    throw forbidden('Only an Owner or Admin can manage this setting', 'OWNER_ADMIN_ONLY');
   }
   return user;
 }

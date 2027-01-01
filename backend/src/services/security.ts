@@ -703,6 +703,36 @@ export class SecurityService {
     }
   }
 
+  // ---------------------------------------------------------------- swap (managed /swapfile through the helper)
+
+  private swapHelperError(res: CommandResult, fallbackCode: string): never {
+    const raw = (res.stderr || res.stdout || '').trim();
+    const marker = /ERROR\[([A-Z0-9_]+)\]:\s*([^\r\n]*)/.exec(raw);
+    const code = marker?.[1] ?? fallbackCode;
+    const message = marker?.[2]?.trim() || raw.slice(-400) || `The swap helper failed (exit ${res.code})`;
+    throw conflict(message, code);
+  }
+
+  async addSwap(input: { sizeMb: number; confirmReplace?: boolean }): Promise<{ ok: boolean; sizeMb: number; output?: string }> {
+    const sizeMb = Number(input.sizeMb);
+    if (!Number.isInteger(sizeMb) || sizeMb < 256 || sizeMb > 65536) {
+      throw badRequest('Swap size must be a whole number between 256 MB and 65536 MB (64 GB)', 'INVALID_SWAP_SIZE');
+    }
+    const confirmReplace = input.confirmReplace === true;
+    const res = await this.helper('swap-add', [String(sizeMb), confirmReplace ? '1' : '0']);
+    if (res.code !== 0) this.swapHelperError(res, 'SWAP_ADD_FAILED');
+    return { ok: true, sizeMb, output: (res.stdout || '').trim().slice(-800) };
+  }
+
+  async removeSwap(): Promise<{ ok: boolean; removedMb: number | null; output?: string }> {
+    const res = await this.helper('swap-remove', []);
+    if (res.code !== 0) this.swapHelperError(res, 'SWAP_REMOVE_FAILED');
+    const output = (res.stdout || '').trim();
+    const sizeMatch = /Removed \/swapfile \((\d+)\s*MB/i.exec(output);
+    const removedMb = sizeMatch ? Number(sizeMatch[1]) : null;
+    return { ok: true, removedMb: Number.isFinite(removedMb) ? removedMb : null, output: output.slice(-800) };
+  }
+
   async applyPanelUpdate(action: 'update' | 'rollback'): Promise<{ ok: boolean; started: boolean; output?: string; message: string }> {
     if (action === 'update' && !this.ctx.config.repoUrl && !this.ctx.settings.get('panel_update_repo')) {
       throw conflict('No update source is configured. Run update.sh with --repo <git url> or set REALMPANEL_REPO on the VPS.', 'NO_UPDATE_SOURCE');

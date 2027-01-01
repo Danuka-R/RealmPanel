@@ -21,6 +21,15 @@
 #       detached transient systemd unit (so the restart does not kill it).
 #   panel-rollback
 #       Restores the saved rollback copy and restarts the panel.
+#   swap-add <sizeMb> <confirmReplace 0|1>
+#       Creates /swapfile (fallocate, or dd as fallback), sets permissions,
+#       formats and enables it, and keeps exactly one /etc/fstab entry.
+#       Refuses when free disk space is less than the requested size + 1 GB,
+#       and refuses to replace a different-sized /swapfile unless confirmed.
+#       Only ever touches /swapfile; other swap devices are never changed.
+#   swap-remove
+#       Turns off and deletes only /swapfile and removes its /etc/fstab entry.
+#       Other swap devices or partitions are never touched.
 #
 # Internal subcommands (only started by this script in a detached unit):
 #   __do-update <repo> <branch>   __do-rollback
@@ -39,9 +48,12 @@ HELPER="/opt/realmpanel/scripts/realmpanel-net.sh"
 LOG_FILE="/var/log/realmpanel-update.log"
 SNAPSHOT_DIR="${DATA_DIR}/.rollback/opt-realmpanel"
 SERVICE_NAME="realmpanel"
+SWAP_FILE="/swapfile"
+FSTAB_FILE="/etc/fstab"
 
 log() { printf '[realmpanel-net] %s\n' "$*"; }
 die() { printf '[realmpanel-net] ERROR: %s\n' "$*" >&2; exit 1; }
+die_code() { printf '[realmpanel-net] ERROR[%s]: %s\n' "$1" "$2" >&2; exit 1; }
 
 valid_domain() {
   local d="$1"
@@ -73,6 +85,11 @@ valid_branch() {
   [[ "$b" != -* ]] || return 1
   [[ "$b" != *..* ]] || return 1
   [[ "$b" =~ $re ]]
+}
+valid_swap_mb() {
+  local mb="$1"
+  [[ "$mb" =~ ^[0-9]{1,5}$ ]] || return 1
+  [ "$mb" -ge 256 ] && [ "$mb" -le 65536 ]
 }
 
 require_root() {
@@ -334,6 +351,162 @@ NODE
   log "Firewall rules applied with $backend"
 }
 
+# --------------------------------------------------------------------------- swap (/swapfile only)
+
+swap_active() {
+  [ -r /proc/swaps ] || return 1
+  awk -v target="$SWAP_FILE" 'NR > 1 && $1 == target { found = 1 } END { exit found ? 0 : 1 }' /proc/swaps
+}
+
+ensure_fstab_entry() {
+  local tmp
+  tmp="$(mktemp /etc/fstab.realmpanel.XXXXXX)" || die "could not create a temporary fstab file"
+  if [ -f "$FSTAB_FILE" ]; then
+    if ! awk -v target="$SWAP_FILE" '$1 != target' "$FSTAB_FILE" > "$tmp"; then
+      rm -f "$tmp"
+      die "could not read /etc/fstab"
+    fi
+    chmod --reference="$FSTAB_FILE" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
+  else
+    : > "$tmp"
+    chmod 0644 "$tmp"
+  fi
+  printf '%s none swap sw 0 0\n' "$SWAP_FILE" >> "$tmp"
+  mv -f "$tmp" "$FSTAB_FILE" || { rm -f "$tmp"; die "could not update /etc/fstab"; }
+}
+
+# Removes every active /etc/fstab line for /swapfile; returns 0 when something was removed.
+remove_fstab_entry() {
+  [ -f "$FSTAB_FILE" ] || return 1
+  awk -v target="$SWAP_FILE" '$1 == target { found = 1 } END { exit found ? 0 : 1 }' "$FSTAB_FILE" || return 1
+  local tmp
+  tmp="$(mktemp /etc/fstab.realmpanel.XXXXXX)" || die "could not create a temporary fstab file"
+  if ! awk -v target="$SWAP_FILE" '$1 != target' "$FSTAB_FILE" > "$tmp"; then
+    rm -f "$tmp"
+    die "could not read /etc/fstab"
+  fi
+  chmod --reference="$FSTAB_FILE" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
+  mv -f "$tmp" "$FSTAB_FILE" || { rm -f "$tmp"; die "could not update /etc/fstab"; }
+  return 0
+}
+
+cmd_swap_add() {
+  [ "$#" -eq 2 ] || die "usage: swap-add <sizeMb> <confirmReplace:0|1>"
+  local size_mb="$1" replace="$2"
+  valid_swap_mb "$size_mb" || die "invalid swap size (use a whole number between 256 and 65536 MB)"
+  case "$replace" in 0|1) ;; *) die "confirmReplace must be 0 or 1" ;; esac
+  [ "$(uname -s)" = "Linux" ] || die "swap management is only supported on Linux"
+  if [ -L "$SWAP_FILE" ]; then
+    die "/swapfile is a symbolic link; refusing to touch it"
+  fi
+  if [ -e "$SWAP_FILE" ] && [ ! -f "$SWAP_FILE" ]; then
+    die "/swapfile exists but is not a regular file; refusing to touch it"
+  fi
+
+  local target_bytes=$((size_mb * 1024 * 1024))
+  local replacing=0
+  local existing_size=0
+  if [ -e "$SWAP_FILE" ]; then
+    existing_size="$(stat -c %s "$SWAP_FILE" 2>/dev/null || echo 0)"
+    if [ "$existing_size" != "$target_bytes" ]; then
+      if [ "$replace" != "1" ]; then
+        die_code "SWAP_REPLACE_REQUIRED" "/swapfile already exists with a different size ($((existing_size / 1024 / 1024)) MB). Confirm replacing it to continue."
+      fi
+      replacing=1
+    fi
+  fi
+
+  # Always leave at least 1 GB free on the root filesystem in addition to the swap file.
+  local avail_kb
+  avail_kb="$(df -Pk / 2>/dev/null | awk 'NR == 2 { print $4 }')" || true
+  if ! [[ "$avail_kb" =~ ^[0-9]+$ ]]; then
+    die "could not determine free disk space on /"
+  fi
+  local need_kb=$((size_mb * 1024 + 1024 * 1024))
+  if [ "$avail_kb" -lt "$need_kb" ]; then
+    die_code "SWAP_NOT_ENOUGH_SPACE" "not enough free disk space for ${size_mb} MB swap plus a 1 GB safety margin (only $((avail_kb / 1024)) MB free)"
+  fi
+
+  local active=0
+  if swap_active; then active=1; fi
+  if [ "$replacing" = "1" ]; then
+    if [ "$active" = "1" ]; then
+      swapoff "$SWAP_FILE" || die_code "SWAP_ADD_FAILED" "could not turn off the existing /swapfile before replacing it"
+    fi
+    rm -f "$SWAP_FILE" || die_code "SWAP_ADD_FAILED" "could not remove the existing /swapfile"
+    active=0
+  fi
+
+  if [ "$active" = "1" ]; then
+    chmod 600 "$SWAP_FILE" || die_code "SWAP_ADD_FAILED" "could not set permissions on /swapfile"
+    ensure_fstab_entry
+    log "/swapfile (${size_mb} MB) is already active"
+    return 0
+  fi
+
+  if [ ! -e "$SWAP_FILE" ]; then
+    if command -v fallocate >/dev/null 2>&1 && fallocate -l "${size_mb}M" "$SWAP_FILE" 2>/dev/null; then
+      :
+    else
+      rm -f "$SWAP_FILE" 2>/dev/null || true
+      command -v dd >/dev/null 2>&1 || die_code "SWAP_ADD_FAILED" "neither fallocate nor dd is available to create /swapfile"
+      dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$size_mb" status=none 2>/dev/null || {
+        rm -f "$SWAP_FILE" 2>/dev/null || true
+        die_code "SWAP_ADD_FAILED" "could not allocate ${size_mb} MB for /swapfile"
+      }
+    fi
+  fi
+
+  chmod 600 "$SWAP_FILE" || die_code "SWAP_ADD_FAILED" "could not set permissions on /swapfile"
+  mkswap "$SWAP_FILE" >/dev/null 2>&1 || die_code "SWAP_ADD_FAILED" "mkswap failed on /swapfile"
+  swapon "$SWAP_FILE" || die_code "SWAP_ADD_FAILED" "swapon failed on /swapfile"
+  ensure_fstab_entry
+
+  if [ "$replacing" = "1" ]; then
+    log "Replaced existing /swapfile with ${size_mb} MB swap"
+  else
+    log "Created ${size_mb} MB swap file at /swapfile"
+  fi
+}
+
+cmd_swap_remove() {
+  [ "$#" -eq 0 ] || die "usage: swap-remove"
+  [ "$(uname -s)" = "Linux" ] || die "swap management is only supported on Linux"
+  if [ -L "$SWAP_FILE" ]; then
+    die "/swapfile is a symbolic link; refusing to touch it"
+  fi
+  if [ -e "$SWAP_FILE" ] && [ ! -f "$SWAP_FILE" ]; then
+    die "/swapfile exists but is not a regular file; refusing to delete it"
+  fi
+
+  local found=0
+  local removed_mb=0
+  if [ -f "$SWAP_FILE" ]; then
+    local bytes
+    bytes="$(stat -c %s "$SWAP_FILE" 2>/dev/null || echo 0)"
+    removed_mb=$((bytes / 1024 / 1024))
+    found=1
+  fi
+  if swap_active; then
+    local active_mb
+    active_mb="$(awk -v target="$SWAP_FILE" 'NR > 1 && $1 == target { print int($3 / 1024); exit }' /proc/swaps 2>/dev/null || true)"
+    if [[ "$active_mb" =~ ^[0-9]+$ ]] && [ "$active_mb" -gt 0 ]; then
+      removed_mb="$active_mb"
+    fi
+    swapoff "$SWAP_FILE" || die_code "SWAP_REMOVE_FAILED" "swapoff /swapfile failed (it may still be in use)"
+    found=1
+  fi
+  if [ -f "$SWAP_FILE" ]; then
+    rm -f "$SWAP_FILE" || die_code "SWAP_REMOVE_FAILED" "could not delete /swapfile"
+    found=1
+  fi
+  if remove_fstab_entry; then found=1; fi
+  if [ "$found" = "0" ]; then
+    die_code "SWAP_NOT_FOUND" "no RealmPanel-managed /swapfile was found; other swap devices were left untouched"
+  fi
+  log "Removed /swapfile (${removed_mb} MB swap); other swap devices were not touched"
+}
+
 # --------------------------------------------------------------------------- panel update / rollback
 
 launch_detached() {
@@ -420,7 +593,7 @@ cmd_do_rollback() {
 # --------------------------------------------------------------------------- main
 
 require_root
-[ "$#" -ge 1 ] || die "usage: realmpanel-net.sh <https-apply|https-remove|firewall-apply|panel-update|panel-rollback> ..."
+[ "$#" -ge 1 ] || die "usage: realmpanel-net.sh <https-apply|https-remove|firewall-apply|panel-update|panel-rollback|swap-add|swap-remove> ..."
 cmd="$1"
 shift
 case "$cmd" in
@@ -429,6 +602,8 @@ case "$cmd" in
   firewall-apply) cmd_firewall_apply "$@" ;;
   panel-update) cmd_panel_update "$@" ;;
   panel-rollback) cmd_panel_rollback "$@" ;;
+  swap-add) cmd_swap_add "$@" ;;
+  swap-remove) cmd_swap_remove "$@" ;;
   __do-update) cmd_do_update "$@" ;;
   __do-rollback) cmd_do_rollback "$@" ;;
   *) die "unknown subcommand: $cmd" ;;

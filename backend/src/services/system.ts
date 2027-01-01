@@ -3,6 +3,24 @@ import os from 'node:os';
 import { APP_VERSION, type AppConfig } from '../config.js';
 import type { ContainerRuntime } from '../runtime/types.js';
 
+export interface SwapStats {
+  totalMb: number;
+  usedMb: number;
+  freeMb: number;
+  percent: number;
+  /** True when an Owner/Admin is signed in and system operations are available. */
+  canManage: boolean;
+  /** True when system operations (the privileged helper) are enabled on this install. */
+  systemOpsEnabled: boolean;
+  /** True only for Owner/Admin accounts (custom roles with panel permissions cannot manage swap). */
+  ownerAdminOnly: boolean;
+  swapfile: {
+    exists: boolean;
+    sizeMb: number | null;
+    active: boolean;
+  };
+}
+
 export interface SystemStats {
   cpuPercent: number;
   cpuCount: number;
@@ -14,6 +32,7 @@ export interface SystemStats {
   diskUsedGb: number;
   diskFreeGb: number;
   diskUsePercent: number;
+  swap: SwapStats;
   uptimeSeconds: number;
   hostname: string;
   platform: string;
@@ -22,6 +41,53 @@ export interface SystemStats {
   panelVersion: string;
   dataDir: string;
   docker: { ok: boolean; version: string | null; runtime: string };
+}
+
+export const SWAP_FILE_PATH = '/swapfile';
+
+/** Extracts SwapTotal and SwapFree (in kB) from the contents of /proc/meminfo. */
+export function parseMeminfoSwap(text: string): { totalKb: number; freeKb: number } {
+  let totalKb = 0;
+  let freeKb = 0;
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const match = /^\s*(SwapTotal|SwapFree):\s*(\d+)\s*kB/i.exec(line);
+    if (!match) continue;
+    const kb = Number(match[2]);
+    if (!Number.isFinite(kb) || kb < 0) continue;
+    if (match[1]!.toLowerCase() === 'swaptotal') totalKb = kb;
+    else freeKb = kb;
+  }
+  return { totalKb, freeKb: Math.min(freeKb, totalKb) };
+}
+
+export interface ProcSwapEntry {
+  filename: string;
+  type: string;
+  sizeKb: number;
+  usedKb: number;
+  priority: number;
+}
+
+/** Parses /proc/swaps (header line followed by "filename type size used priority"). */
+export function parseProcSwaps(text: string): ProcSwapEntry[] {
+  const entries: ProcSwapEntry[] = [];
+  const lines = String(text ?? '').split(/\r?\n/);
+  for (const line of lines.slice(1)) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 5) continue;
+    const sizeKb = Number(parts[2]);
+    const usedKb = Number(parts[3]);
+    const priority = Number(parts[4]);
+    if (!parts[0] || !parts[1]) continue;
+    entries.push({
+      filename: parts[0],
+      type: parts[1],
+      sizeKb: Number.isFinite(sizeKb) && sizeKb > 0 ? sizeKb : 0,
+      usedKb: Number.isFinite(usedKb) && usedKb > 0 ? usedKb : 0,
+      priority: Number.isFinite(priority) ? priority : 0,
+    });
+  }
+  return entries;
 }
 
 let lastCpuSample: { idle: number; total: number } | null = null;
@@ -64,6 +130,44 @@ export async function getSystemStats(config: AppConfig, runtime: ContainerRuntim
   }
   const diskUsed = Math.max(0, diskTotal - diskFree);
   const round1 = (n: number) => Math.round(n * 10) / 10;
+
+  // Swap usage comes from /proc/meminfo; /proc/swaps and /swapfile tell us whether
+  // the swap is RealmPanel's own managed swap file (other devices are never touched).
+  let meminfoText = '';
+  try {
+    meminfoText = await fs.promises.readFile('/proc/meminfo', 'utf8');
+  } catch {
+    meminfoText = '';
+  }
+  const swapKb = parseMeminfoSwap(meminfoText);
+  const swapTotalMb = Math.round(swapKb.totalKb / 1024);
+  const swapUsedMb = Math.max(0, Math.round((swapKb.totalKb - swapKb.freeKb) / 1024));
+  const swapFreeMb = Math.max(0, swapTotalMb - swapUsedMb);
+  const swapPercent = swapKb.totalKb > 0 ? round1(((swapKb.totalKb - swapKb.freeKb) / swapKb.totalKb) * 100) : 0;
+
+  let procSwapsText = '';
+  try {
+    procSwapsText = await fs.promises.readFile('/proc/swaps', 'utf8');
+  } catch {
+    procSwapsText = '';
+  }
+  const activeSwapfile = parseProcSwaps(procSwapsText).find((e) => e.filename === SWAP_FILE_PATH);
+  let swapfileExists = false;
+  let swapfileSizeMb: number | null = null;
+  try {
+    const st = await fs.promises.stat(SWAP_FILE_PATH);
+    if (st.isFile()) {
+      swapfileExists = true;
+      swapfileSizeMb = round1(st.size / (1024 * 1024));
+    }
+  } catch {
+    // No /swapfile (or not readable): fall back to the /proc/swaps entry below.
+  }
+  if (!swapfileExists && activeSwapfile) {
+    swapfileExists = true;
+    swapfileSizeMb = round1(activeSwapfile.sizeKb / 1024);
+  }
+
   let dockerOk = false;
   let dockerVersion: string | null = null;
   try {
@@ -83,6 +187,20 @@ export async function getSystemStats(config: AppConfig, runtime: ContainerRuntim
     diskUsedGb: round1(diskUsed / (1024 * 1024 * 1024)),
     diskFreeGb: round1(diskFree / (1024 * 1024 * 1024)),
     diskUsePercent: diskTotal > 0 ? round1((diskUsed / diskTotal) * 100) : 0,
+    swap: {
+      totalMb: swapTotalMb,
+      usedMb: swapUsedMb,
+      freeMb: swapFreeMb,
+      percent: swapPercent,
+      canManage: false,
+      systemOpsEnabled: false,
+      ownerAdminOnly: false,
+      swapfile: {
+        exists: swapfileExists,
+        sizeMb: swapfileSizeMb,
+        active: Boolean(activeSwapfile),
+      },
+    },
     uptimeSeconds: Math.round(os.uptime()),
     hostname: os.hostname(),
     platform: `${os.type()} ${os.release()}`,

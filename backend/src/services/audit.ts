@@ -73,4 +73,5 @@ export const AUDIT_ACTION_GROUPS = [
   'player',
   'role',
   'security',
+  'system',
 ];

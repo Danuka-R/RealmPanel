@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { offlineUuid } from '../src/services/players.js';
+import { parseLeaveLine } from '../src/services/servers.js';
 import {
   USER_PASSWORD,
   authHeaders,
@@ -611,6 +612,98 @@ describe('player lists: whitelist, ops, bans, mutes, history, import/export, sha
     await waitFor(async () => !(await manage()).online.includes('Venom_Strike69'));
     raw('>....[04:15:00 INFO]: There are 0 of a max of 20 players online:');
     await waitFor(async () => (await manage()).online.length === 0);
+
+    await power(t.app, token, serverId, 'stop');
+    await waitForState(t.app, token, serverId, 'offline');
+  }, 90_000);
+
+  it('parses every live leave line format, including >.... prefixed Paper, plugin and AuthMe lines', () => {
+    expect(parseLeaveLine('>....[04:14:59 INFO]: [-] Venom_Strike69')).toBe('Venom_Strike69');
+    expect(parseLeaveLine('>....[04:14:59 INFO]: Venom_Strike69 lost connection: Disconnected')).toBe('Venom_Strike69');
+    expect(parseLeaveLine('>....[04:14:59 INFO]: Venom_Strike69 lost connection: Timed out')).toBe('Venom_Strike69');
+    expect(parseLeaveLine('>....[04:14:59 INFO]: Venom_Strike69 left the game')).toBe('Venom_Strike69');
+    expect(parseLeaveLine('>....[04:14:59 INFO]: [AuthMe] Venom_Strike69 logged out')).toBe('Venom_Strike69');
+    expect(parseLeaveLine('>....[04:14:59 INFO]: [AuthMe] Venom_Strike69 logged out!')).toBe('Venom_Strike69');
+    expect(parseLeaveLine('>....[04:14:59 INFO]: [AuthMe] Venom_Strike69 logged out at /127.0.0.1')).toBe('Venom_Strike69');
+    expect(parseLeaveLine('>....[04:14:59 INFO]: Venom_Strike69 joined the game')).toBeNull();
+    expect(parseLeaveLine('>....[04:14:59 INFO]: There are 0 of a max of 20 players online:')).toBeNull();
+  });
+
+  it('removes disconnected players immediately on exact >.... leave lines and reconciles missed leaves with a quiet list probe', async () => {
+    expect((await req('PUT', `/api/servers/${serverId}/security`, { antiBotEnabled: false, antiBotWhitelistOnly: false, antiBotMinPlaytimeSec: 0 })).statusCode).toBe(200);
+    expect((await power(t.app, token, serverId, 'start')).statusCode).toBe(200);
+    await waitForState(t.app, token, serverId, 'online');
+    const row = () => t.app.ctx.servers.getServerRow(serverId)!;
+    const cid = () => row().container_id!;
+    const rt = t.app.ctx.servers.getRuntime(serverId);
+    // Keep the automatic probe out of the exact-format section so only the emitted lines change state.
+    rt.lastPlayerProbeAt = Number.MAX_SAFE_INTEGER;
+    const raw = (line: string) => t.runtime.emitRawLog(cid(), line);
+    const online = async () => (await manage()).online as string[];
+    const headerCount = async () => {
+      const res = await req('GET', `/api/servers/${serverId}`);
+      expect(res.statusCode, res.body).toBe(200);
+      return res.json().server.status.playerCount as number;
+    };
+
+    // 1. Paper/plugin "[-] name" line removes immediately and updates the header player count.
+    raw('>....[04:20:00 INFO]: Venom_Strike69 joined the game');
+    await waitFor(async () => (await online()).includes('Venom_Strike69'));
+    expect(await headerCount()).toBe(1);
+    raw('>....[04:20:01 INFO]: [-] Venom_Strike69');
+    await waitFor(async () => !(await online()).includes('Venom_Strike69'));
+    expect(await headerCount()).toBe(0);
+
+    // 2. Vanilla/Paper "lost connection" line (rejoin confirmed by AuthMe first).
+    raw('>....[04:20:02 INFO]: [AuthMe] Venom_Strike69 logged in with session 1234567890 at /127.0.0.1');
+    await waitFor(async () => (await online()).includes('Venom_Strike69'));
+    raw('>....[04:20:03 INFO]: Venom_Strike69 lost connection: Disconnected');
+    await waitFor(async () => !(await online()).includes('Venom_Strike69'));
+    expect(await headerCount()).toBe(0);
+
+    // 3. Classic "left the game" line.
+    raw('>....[04:20:04 INFO]: [AuthMe] Venom_Strike69 logged in with session 1234567890 at /127.0.0.1');
+    await waitFor(async () => (await online()).includes('Venom_Strike69'));
+    raw('>....[04:20:05 INFO]: Venom_Strike69 left the game');
+    await waitFor(async () => !(await online()).includes('Venom_Strike69'));
+
+    // 4. AuthMe logout line.
+    raw('>....[04:20:06 INFO]: [AuthMe] Venom_Strike69 logged in with session 1234567890 at /127.0.0.1');
+    await waitFor(async () => (await online()).includes('Venom_Strike69'));
+    raw('>....[04:20:07 INFO]: [AuthMe] Venom_Strike69 logged out!');
+    await waitFor(async () => !(await online()).includes('Venom_Strike69'));
+    expect(await headerCount()).toBe(0);
+
+    // 5. A missed leave line self-corrects via the automatic list probe and stays out of the visible console.
+    raw('>....[04:20:08 INFO]: Venom_Strike69 joined the game');
+    await waitFor(async () => (await online()).includes('Venom_Strike69'));
+    expect(await headerCount()).toBe(1);
+    // The fake server has no players in its own set, so its list reply reports 0 (simulating a missed leave line).
+    const sentBefore = t.runtime.sentCommands(cid()).length;
+    const consoleBefore = t.app.ctx.servers.getConsoleBuffer(serverId, 600).length;
+    expect(await t.app.ctx.servers.probePlayerList(row(), rt, true)).toBe(true);
+    expect(t.runtime.sentCommands(cid()).slice(sentBefore)).toEqual(['list']);
+    await waitFor(async () => (await online()).length === 0);
+    expect(await headerCount()).toBe(0);
+    const consoleAfter = t.app.ctx.servers.getConsoleBuffer(serverId, 600);
+    expect(consoleAfter.slice(consoleBefore).filter((l) => /players online:/i.test(l))).toEqual([]);
+
+    // The probe is throttled (no console spam) and runs again after 30 seconds (self-corrects within a minute).
+    const sentAfterProbe = t.runtime.sentCommands(cid()).length;
+    rt.lastPlayerProbeAt = Date.now();
+    expect(await t.app.ctx.servers.probePlayerList(row(), rt)).toBe(false);
+    expect(t.runtime.sentCommands(cid()).length).toBe(sentAfterProbe);
+    raw('>....[04:20:09 INFO]: Venom_Strike69 joined the game');
+    await waitFor(async () => (await online()).includes('Venom_Strike69'));
+    rt.lastPlayerProbeAt = Date.now() - 31_000;
+    expect(await t.app.ctx.servers.probePlayerList(row(), rt)).toBe(true);
+    await waitFor(async () => (await online()).length === 0);
+    expect(t.runtime.sentCommands(cid()).filter((c) => c === 'list').length).toBe(2);
+
+    // Manual list output is still shown once the automatic probe window is over.
+    rt.autoListProbeUntil = 0;
+    raw('>....[04:20:10 INFO]: There are 0 of a max of 20 players online:');
+    await waitFor(() => t.app.ctx.servers.getConsoleBuffer(serverId, 600).some((l) => l.includes('There are 0 of a max of 20 players online:')));
 
     await power(t.app, token, serverId, 'stop');
     await waitForState(t.app, token, serverId, 'offline');
