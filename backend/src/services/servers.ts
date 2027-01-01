@@ -1009,8 +1009,11 @@ export class ServerManager {
       args = ['-jar', server.jar_file || 'server.jar', 'nogui'];
     }
     const serverDir = this.serverDir(server.id);
-    // One-click add-ons (Geyser, Voice Chat, BlueMap) need extra published ports.
-    const addonRows = this.ctx.db.prepare('SELECT project_id, enabled FROM addons WHERE server_id = ?').all(server.id) as Array<{ project_id: string | null; enabled: number }>;
+    // One-click add-ons (Geyser, Voice Chat, BlueMap) need extra published ports. Match legacy rows
+    // by Modrinth slug/title/filename too, because real Modrinth project ids are hashes.
+    const addonRows = this.ctx.db
+      .prepare('SELECT project_id, project_slug, project_title, filename, enabled FROM addons WHERE server_id = ?')
+      .all(server.id) as Array<{ project_id: string | null; project_slug: string | null; project_title: string | null; filename: string | null; enabled: number }>;
     const extraPorts = bundlePortsFor(server, addonRows);
     const ports = [
       { hostPort: server.port, containerPort: 25565, protocol: 'tcp' as const },

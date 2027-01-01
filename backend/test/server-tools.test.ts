@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { bundlePortsFor } from '../src/services/tools.js';
 import {
   USER_PASSWORD,
   authHeaders,
@@ -586,15 +587,18 @@ describe('server tools: world templates, regenerate, export/import, clone, datap
   });
 
   it('publishes add-on ports on install, unpublishes them on remove/disable, and migrates an existing install on next start', async () => {
+    // Use hashed Modrinth project ids, like the real API (the slug is stored in project_slug).
     seedModrinth(t.upstream.state, {
-      id: 'bluemap',
+      id: 'N8uN1b2F',
+      slug: 'bluemap',
       title: 'BlueMap',
       projectType: 'plugin',
       loaders: ['paper', 'purpur', 'spigot', 'bukkit'],
       versions: [{ id: 'bluemap-v1', versionNumber: '5.0.0', mc: ['1.21.11'] }],
     });
     seedModrinth(t.upstream.state, {
-      id: 'simple-voice-chat',
+      id: '9e2R5Yob',
+      slug: 'simple-voice-chat',
       title: 'Simple Voice Chat',
       projectType: 'plugin',
       loaders: ['paper', 'purpur', 'spigot', 'bukkit'],
@@ -659,8 +663,9 @@ describe('server tools: world templates, regenerate, export/import, clone, datap
     expect(fs.readFileSync(path.join(dir, 'port-test-marker.txt'), 'utf8')).toBe('keep');
 
     // Removing BlueMap while running restarts the container and unpublishes TCP 8100.
-    const addons = (await req('GET', `/api/servers/${id}/addons?checkUpdates=0`)).json().addons as Array<{ id: string; project_id: string }>;
-    const bluemap = addons.find((a) => a.project_id === 'bluemap')!;
+    const addons = (await req('GET', `/api/servers/${id}/addons?checkUpdates=0`)).json().addons as Array<{ id: string; project_slug: string | null }>;
+    const bluemap = addons.find((a) => a.project_slug === 'bluemap')!;
+    expect(bluemap).toBeTruthy();
     const beforeDelete = (await infoOf())!.id;
     const deleted = await req('DELETE', `/api/servers/${id}/addons/${bluemap.id}`);
     expect(deleted.statusCode, deleted.body).toBe(200);
@@ -672,7 +677,8 @@ describe('server tools: world templates, regenerate, export/import, clone, datap
     expect(await hasPort(24454, 'udp')).toBe(true);
 
     // Disabling Voice Chat while running unpublishes UDP 24454 too.
-    const voice = addons.find((a) => a.project_id === 'simple-voice-chat')!;
+    const voice = addons.find((a) => a.project_slug === 'simple-voice-chat')!;
+    expect(voice).toBeTruthy();
     const beforeToggle = (await infoOf())!.id;
     const toggled = await req('POST', `/api/servers/${id}/addons/${voice.id}/toggle`, { enabled: false });
     expect(toggled.statusCode, toggled.body).toBe(200);
@@ -683,25 +689,45 @@ describe('server tools: world templates, regenerate, export/import, clone, datap
     await power(t.app, token, id, 'stop');
     await waitForState(t.app, token, id, 'offline');
 
-    // Existing server with an add-on row from before this fix: its old container lacks the port.
-    // The next start recreates the container with the port without deleting the server or its files.
+    // Existing server with legacy add-on rows from before this fix: real Modrinth hashed project
+    // ids with slugs, and even a manual row with no project metadata at all. Its old container
+    // lacks all extra ports; the next start recreates it with them without deleting server files.
     const legacyId = (await createServer(t.app, token, { name: 'Legacy Ports Paper', type: 'paper', mcVersion: '1.21.11' })).id as string;
     const legacyDir = t.app.ctx.servers.serverDir(legacyId);
     const legacyRow = t.app.ctx.servers.getServerRow(legacyId)!;
     const oldContainerId = legacyRow.container_id!;
     expect(await hasPort(8100, 'tcp', legacyId)).toBe(false);
+    expect(await hasPort(19132, 'udp', legacyId)).toBe(false);
+    expect(await hasPort(24454, 'udp', legacyId)).toBe(false);
     fs.writeFileSync(path.join(legacyDir, 'legacy-marker.txt'), 'keep');
-    t.app.ctx.db
-      .prepare(
-        "INSERT INTO addons (id, server_id, project_id, project_title, project_slug, version_id, version_number, filename, source, enabled, installed_at) VALUES (?, ?, 'bluemap', 'BlueMap', 'bluemap', 'bluemap-v1', '5.0.0', 'bluemap-5.0.0.jar', 'modrinth', 1, ?)",
-      )
-      .run('legacy-bluemap', legacyId, new Date().toISOString());
+    const installedAt = new Date().toISOString();
+    const insertAddon = t.app.ctx.db.prepare(
+      'INSERT INTO addons (id, server_id, project_id, project_title, project_slug, version_id, version_number, filename, source, enabled, installed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    insertAddon.run('legacy-bluemap', legacyId, 'N8uN1b2F', 'BlueMap', 'bluemap', 'bluemap-v1', '5.0.0', 'BlueMap-5.0.0.jar', 'modrinth', 1, installedAt);
+    insertAddon.run('legacy-geyser', legacyId, 'wKkoqHrH', 'Geyser', 'geyser', 'geyser-v1', '2.4.0', 'Geyser-Spigot.jar', 'modrinth', 1, installedAt);
+    insertAddon.run('legacy-voicechat', legacyId, '9e2R5Yob', 'Simple Voice Chat', 'simple-voice-chat', 'svc-v1', '2.5.0', 'voicechat-bukkit-2.5.0.jar', 'modrinth', 1, installedAt);
+    // Filename/title fallback for rows with no project id or slug, and disabled rows stay unpublished.
+    const fallbackPorts = bundlePortsFor(legacyRow, [
+      { enabled: 1, project_id: null, project_slug: null, project_title: null, filename: 'Geyser-Spigot-2.4.0.jar' },
+      { enabled: 1, filename: 'voicechat-bukkit-2.5.0.jar' },
+      { enabled: 0, project_slug: 'bluemap', filename: 'BlueMap-5.0.0.jar' },
+    ]);
+    expect(fallbackPorts).toEqual(
+      expect.arrayContaining([
+        { hostPort: 19132, containerPort: 19132, protocol: 'udp' },
+        { hostPort: 24454, containerPort: 24454, protocol: 'udp' },
+      ]),
+    );
+    expect(fallbackPorts.some((p) => p.hostPort === 8100)).toBe(false);
     expect((await power(t.app, token, legacyId, 'start')).statusCode).toBe(200);
     await waitForState(t.app, token, legacyId, 'online');
     const migratedRow = t.app.ctx.servers.getServerRow(legacyId)!;
     expect(migratedRow).toBeTruthy();
     expect(migratedRow.container_id).not.toBe(oldContainerId);
     expect(await hasPort(8100, 'tcp', legacyId)).toBe(true);
+    expect(await hasPort(19132, 'udp', legacyId)).toBe(true);
+    expect(await hasPort(24454, 'udp', legacyId)).toBe(true);
     expect(fs.readFileSync(path.join(legacyDir, 'legacy-marker.txt'), 'utf8')).toBe('keep');
     await power(t.app, token, legacyId, 'stop');
     await waitForState(t.app, token, legacyId, 'offline');

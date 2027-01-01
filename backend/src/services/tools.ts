@@ -97,12 +97,48 @@ export const ADDON_BUNDLES: AddonBundle[] = [
   },
 ];
 
-export function bundlePortsFor(server: ServerRow, addonRows: Array<Pick<AddonRow, 'project_id' | 'enabled'>>): Array<{ hostPort: number; containerPort: number; protocol: 'tcp' | 'udp' }> {
-  const installed = new Set(addonRows.filter((r) => r.enabled === 1 && r.project_id).map((r) => String(r.project_id).toLowerCase()));
+export interface BundleAddonRow {
+  enabled: number;
+  project_id?: string | null;
+  project_slug?: string | null;
+  project_title?: string | null;
+  filename?: string | null;
+}
+
+/** Extra filename/title aliases for bundle projects (Modrinth ids are hashes, not slugs). */
+const BUNDLE_PROJECT_ALIASES: Record<string, string[]> = {
+  geyser: ['geyser'],
+  floodgate: ['floodgate'],
+  viaversion: ['viaversion'],
+  'simple-voice-chat': ['simplevoicechat', 'voicechat'],
+  bluemap: ['bluemap'],
+};
+
+function normalizeAddonToken(value: string | null | undefined): string {
+  return String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Matches an installed add-on row against a one-click bundle project. Real Modrinth installs store
+ * the hashed project id in `project_id`, with the human slug in `project_slug`; older/manual rows
+ * may only have a title or filename. All of those identify the same add-on for port derivation.
+ */
+export function addonMatchesBundleProject(row: BundleAddonRow, projectId: string): boolean {
+  const wanted = new Set([projectId, ...(BUNDLE_PROJECT_ALIASES[projectId] ?? [])].map((v) => normalizeAddonToken(v)).filter(Boolean));
+  const identifiers = [row.project_id, row.project_slug, row.project_title].map((v) => normalizeAddonToken(v)).filter(Boolean);
+  if (identifiers.some((v) => wanted.has(v))) return true;
+  const base = String(row.filename ?? '').replace(/\.(jar|zip)(\.disabled)?$/i, '');
+  const filename = normalizeAddonToken(base);
+  if (!filename) return false;
+  return [...wanted].some((id) => id.length >= 4 && (filename === id || filename.startsWith(id) || filename.includes(id)));
+}
+
+export function bundlePortsFor(server: ServerRow, addonRows: BundleAddonRow[]): Array<{ hostPort: number; containerPort: number; protocol: 'tcp' | 'udp' }> {
+  const enabledRows = addonRows.filter((r) => r.enabled === 1);
   const ports: Array<{ hostPort: number; containerPort: number; protocol: 'tcp' | 'udp' }> = [];
   for (const bundle of ADDON_BUNDLES) {
-    if (!ports.length && !bundle.ports.length) continue;
-    const wanted = bundle.projects.some((p) => installed.has(p.projectId));
+    if (!bundle.ports.length) continue;
+    const wanted = bundle.projects.some((p) => enabledRows.some((row) => addonMatchesBundleProject(row, p.projectId)));
     if (!wanted) continue;
     for (const p of bundle.ports) {
       if (!ports.some((x) => x.hostPort === p.port && x.protocol === p.protocol)) ports.push({ hostPort: p.port, containerPort: p.port, protocol: p.protocol });
@@ -453,7 +489,7 @@ export class ToolsService {
     const rows = this.ctx.db.prepare('SELECT * FROM addons WHERE server_id = ?').all(server.id) as AddonRow[];
     return ADDON_BUNDLES.map((b) => {
       const projects = b.projects.map((p) => {
-        const row = rows.find((r) => r.project_id === p.projectId);
+        const row = rows.find((r) => addonMatchesBundleProject(r, p.projectId));
         return { projectId: p.projectId, title: p.title, installed: Boolean(row), versionNumber: row?.version_number ?? null, enabled: row ? row.enabled === 1 : false };
       });
       return {
@@ -475,8 +511,9 @@ export class ToolsService {
     if (!server.addon_kind) throw badRequest('This server type does not load plugins or mods.', 'NO_ADDON_SUPPORT');
     this.ctx.modrinth.syncFiles(server);
     const installed: Array<{ projectId: string; title: string; version: string; status: 'installed' | 'already_installed' }> = [];
+    const existingRows = this.ctx.db.prepare('SELECT * FROM addons WHERE server_id = ?').all(server.id) as AddonRow[];
     for (const project of bundle.projects) {
-      const existing = this.ctx.db.prepare('SELECT * FROM addons WHERE server_id = ? AND project_id = ?').get(server.id, project.projectId) as AddonRow | undefined;
+      const existing = existingRows.find((r) => addonMatchesBundleProject(r, project.projectId));
       if (existing) {
         installed.push({ projectId: project.projectId, title: project.title, version: existing.version_number ?? '', status: 'already_installed' });
         continue;
