@@ -14,7 +14,7 @@ import {
   hasPermission,
   parseBody,
   requireServerPermission,
-  serializeServer,
+  serializeServerForRequest,
 } from './helpers.js';
 
 const worldSchema = z.object({
@@ -123,7 +123,7 @@ export async function serverToolRoutes(app: FastifyInstance): Promise<void> {
     const fresh = ctx.servers.getServerRow(server.id) ?? server;
     return {
       config,
-      server: serializeServer(ctx, fresh, await ctx.servers.getStatus(fresh, { sample: false })),
+      server: serializeServerForRequest(ctx, req, fresh, await ctx.servers.getStatus(fresh, { sample: false })),
     };
   });
 
@@ -132,7 +132,7 @@ export async function serverToolRoutes(app: FastifyInstance): Promise<void> {
     const body = parseBody(regenerateSchema, req.body ?? {});
     const result = await ctx.tools.regenerateWorld(server, actorOf(req), body.config);
     const fresh = ctx.servers.getServerRow(server.id) ?? server;
-    return { ...result, server: serializeServer(ctx, fresh, await ctx.servers.getStatus(fresh, { sample: false })) };
+    return { ...result, server: serializeServerForRequest(ctx, req, fresh, await ctx.servers.getStatus(fresh, { sample: false })) };
   });
 
   app.get('/api/world-templates', async (req) => {
@@ -414,6 +414,6 @@ export async function serverToolRoutes(app: FastifyInstance): Promise<void> {
     });
     reply.code(201);
     const fresh = ctx.servers.getServerRow(row.id)!;
-    return { server: serializeServer(ctx, fresh, await ctx.servers.getStatus(fresh, { sample: false })) };
+    return { server: serializeServerForRequest(ctx, req, fresh, await ctx.servers.getStatus(fresh, { sample: false })) };
   });
 }

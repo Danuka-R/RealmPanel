@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import App from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { setToken } from './api';
@@ -127,6 +127,54 @@ describe('App', () => {
     expect(screen.getAllByText('Install plugins and mods').length).toBeGreaterThanOrEqual(2);
     expect(screen.getAllByText('View and export the audit log')[0]!.getAttribute('title')).toBe('panel.audit');
     expect(screen.queryByText('Something went wrong')).toBeNull();
+    await waitFor(() => expect(unmatched).toEqual([]));
+  });
+
+  it('shows the Access card on server Settings with owner protection and shared role controls', async () => {
+    const { unmatched } = renderRoute(`/servers/${SERVER_ID}?tab=settings`);
+
+    const heading = await screen.findByRole('heading', { name: /^Access$/ });
+    const card = heading.closest('section');
+    expect(card).not.toBeNull();
+    await waitFor(() => expect(within(card!).getByText('moduser')).toBeTruthy());
+    expect(within(card!).getByText('owner')).toBeTruthy();
+    expect(within(card!).getByText('Owner')).toBeTruthy();
+    expect(within(card!).getByText(/Shared access/)).toBeTruthy();
+    expect((within(card!).getByLabelText(/Access role for moduser/i) as HTMLSelectElement).value).toBe('moderator');
+    expect(within(card!).queryByRole('button', { name: /Remove owner's access/i })).toBeNull();
+    expect(within(card!).getByRole('button', { name: /Remove moduser's access/i })).toBeTruthy();
+    expect(within(card!).getByLabelText(/Panel user/i)).toBeTruthy();
+    expect(within(card!).getByLabelText(/Role on this server/i)).toBeTruthy();
+    expect(within(card!).getByRole('button', { name: /Share server/i })).toBeTruthy();
+    expect(screen.queryByText('Something went wrong')).toBeNull();
+    await waitFor(() => expect(unmatched).toEqual([]));
+  });
+
+  it('shows the shared role badge in My Servers and hides the Access card from non-owners', async () => {
+    const first = renderRoute('/', {
+      server: { shared: true, role: 'moderator', roleLabel: 'Moderator', isOwner: false },
+    });
+    expect(await screen.findByText(/Shared .* Moderator/)).toBeTruthy();
+    await waitFor(() => expect(first.unmatched).toEqual([]));
+    cleanup();
+
+    const second = renderRoute(`/servers/${SERVER_ID}?tab=settings`, {
+      server: { shared: true, role: 'moderator', roleLabel: 'Moderator', isOwner: false, permissions: undefined },
+    });
+    expect(await screen.findByRole('heading', { name: /Server name/ })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: /^Access$/ })).toBeNull();
+    await waitFor(() => expect(second.unmatched).toEqual([]));
+  });
+
+  it('shows accessible server counts including shared servers in Admin Users', async () => {
+    const { unmatched } = renderRoute('/admin?tab=users');
+
+    expect(await screen.findByRole('heading', { name: /^Users/ })).toBeTruthy();
+    const name = await screen.findByText('moduser');
+    const row = name.closest('.user-row');
+    expect(row).not.toBeNull();
+    expect(within(row as HTMLElement).getByText('1 accessible server')).toBeTruthy();
+    expect(within(row as HTMLElement).getByText(/0 owned .* 1 shared/)).toBeTruthy();
     await waitFor(() => expect(unmatched).toEqual([]));
   });
 });

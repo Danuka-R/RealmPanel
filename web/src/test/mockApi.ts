@@ -213,6 +213,11 @@ const server: Server = {
   maxConnectionsPerIp: 3,
   connectionThrottleMs: 500,
   encryptBackups: false,
+  role: 'owner',
+  roleLabel: 'Owner',
+  isOwner: true,
+  shared: false,
+  permissions: ALL_PERMISSIONS,
   status: {
     state: 'online',
     players: ['Alex', 'Steve'],
@@ -353,7 +358,7 @@ const playerHistory: PlayerHistoryEntry[] = [
 ];
 
 const users: AdminUser[] = [
-  { ...owner, serverCount: 1, twoFactorEnabled: false },
+  { ...owner, serverCount: 1, accessibleServerCount: 1, ownedServerCount: 1, sharedServerCount: 0, twoFactorEnabled: false },
   {
     id: 'user-admin',
     username: 'admin',
@@ -361,6 +366,9 @@ const users: AdminUser[] = [
     createdAt: '2026-02-01T00:00:00.000Z',
     lastLoginAt: NOW,
     serverCount: 0,
+    accessibleServerCount: 0,
+    ownedServerCount: 0,
+    sharedServerCount: 0,
     twoFactorEnabled: true,
   },
   {
@@ -369,7 +377,10 @@ const users: AdminUser[] = [
     role: 'moderator',
     createdAt: '2026-03-01T00:00:00.000Z',
     lastLoginAt: null,
-    serverCount: 0,
+    serverCount: 1,
+    accessibleServerCount: 1,
+    ownedServerCount: 0,
+    sharedServerCount: 1,
     twoFactorEnabled: false,
   },
   {
@@ -537,6 +548,7 @@ export interface MockApiOptions {
   needsSetup?: boolean;
   onUnmatched?: (path: string) => void;
   systemStats?: Partial<SystemStats>;
+  server?: Partial<Server>;
 }
 
 /** A realistic fetch mock covering every API endpoint used by the app on mount. */
@@ -546,6 +558,7 @@ export function createFetchMock(options: MockApiOptions = {}) {
     const url = new URL(rawUrl, 'http://localhost');
     const path = url.pathname;
     const method = (init?.method ?? 'GET').toUpperCase();
+    const serverView: Server = { ...server, ...(options.server ?? {}) };
 
     if (method !== 'GET') {
       return json({ error: `Unexpected ${method} ${path} in render smoke test` }, 405);
@@ -644,10 +657,52 @@ export function createFetchMock(options: MockApiOptions = {}) {
       return json(updateStatus);
     }
     if (path === '/api/servers') {
-      return json({ servers: [server] });
+      return json({ servers: [serverView] });
     }
     if (path === `/api/servers/${server.id}`) {
-      return json({ server });
+      return json({ server: serverView });
+    }
+    if (path === `/api/servers/${server.id}/access`) {
+      const accessOwner = {
+        id: null,
+        userId: owner.id,
+        username: owner.username,
+        role: 'owner',
+        roleLabel: 'Owner',
+        isOwner: true,
+        removable: false,
+        permissions: ALL_PERMISSIONS,
+        createdAt: null,
+        updatedAt: null,
+      };
+      const sharedEntry = {
+        id: 'access-1',
+        userId: 'user-mod',
+        username: 'moduser',
+        role: 'moderator',
+        roleLabel: 'Moderator',
+        isOwner: false,
+        removable: true,
+        permissions: MODERATOR_PERMISSIONS,
+        createdAt: '2026-12-20T10:00:00.000Z',
+        updatedAt: '2026-12-20T10:00:00.000Z',
+      };
+      return json({
+        owner: { id: owner.id, username: owner.username, role: 'owner', roleLabel: 'Owner' },
+        access: [accessOwner, sharedEntry],
+        entries: [accessOwner, sharedEntry],
+        users: users.map((u) => ({
+          id: u.id,
+          username: u.username,
+          role: u.role,
+          roleLabel: roles.find((r) => r.key === u.role)?.name ?? u.role,
+          isOwner: u.id === owner.id,
+          hasAccess: u.id === owner.id || u.id === 'user-mod',
+        })),
+        roles: roles
+          .filter((r) => r.key === 'moderator' || r.key === 'helper' || r.key === 'viewer' || !r.builtin)
+          .map((r) => ({ key: r.key, name: r.name, builtin: r.builtin, description: r.description, permissions: r.permissions })),
+      });
     }
     if (path === `/api/servers/${server.id}/performance`) {
       return json({

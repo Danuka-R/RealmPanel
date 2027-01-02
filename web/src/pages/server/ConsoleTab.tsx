@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { CircleAlert, Cpu, Eraser, MemoryStick, RefreshCw, Send, Terminal, Users, Wifi, WifiOff } from 'lucide-react';
 import { api, errorMessage, type Server, type ServerStatus } from '../../api';
-import { useAuth } from '../../auth';
+import { useCan } from '../../auth';
 import { useConsoleSocket } from '../../hooks';
 import { Button, EmptyState, Notice, ProgressBar, StatusPill, useToast } from '../../ui';
 import { MetricChart } from '../../components/Charts';
@@ -19,7 +19,7 @@ const MAX_LINES = 1000;
 
 export function ConsoleTab({ server, onServerChange }: { server: Server; onServerChange: (s: Server) => void }) {
   const toast = useToast();
-  const { can } = useAuth();
+  const can = useCan();
   const canSendCommands = can('server.console');
   const canRetryInstall = can('server.properties');
   const [lines, setLines] = useState<string[]>([]);

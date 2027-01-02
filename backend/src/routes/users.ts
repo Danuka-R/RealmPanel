@@ -37,10 +37,23 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/users', async (req) => {
     requirePermission(req, 'panel.users');
     const users = ctx.db.prepare('SELECT * FROM users ORDER BY created_at ASC').all() as UserRow[];
-    const counts = ctx.db.prepare('SELECT user_id, COUNT(*) AS c FROM servers GROUP BY user_id').all() as Array<{ user_id: string; c: number }>;
-    const map = new Map(counts.map((c) => [c.user_id, c.c]));
+    const ownedCounts = ctx.db.prepare('SELECT user_id, COUNT(*) AS c FROM servers GROUP BY user_id').all() as Array<{ user_id: string; c: number }>;
+    const sharedCounts = ctx.db.prepare('SELECT user_id, COUNT(*) AS c FROM server_access GROUP BY user_id').all() as Array<{ user_id: string; c: number }>;
+    const ownedMap = new Map(ownedCounts.map((c) => [c.user_id, c.c]));
+    const sharedMap = new Map(sharedCounts.map((c) => [c.user_id, c.c]));
     return {
-      users: users.map((u) => withPerms(u, { serverCount: map.get(u.id) ?? 0, twoFactorEnabled: u.totp_enabled === 1 })),
+      users: users.map((u) => {
+        const owned = ownedMap.get(u.id) ?? 0;
+        const shared = sharedMap.get(u.id) ?? 0;
+        const accessible = owned + shared;
+        return withPerms(u, {
+          serverCount: accessible,
+          accessibleServerCount: accessible,
+          ownedServerCount: owned,
+          sharedServerCount: shared,
+          twoFactorEnabled: u.totp_enabled === 1,
+        });
+      }),
       roles: ctx.roles.list().map((r) => ({ key: r.key, name: r.name, builtin: r.builtin })),
     };
   });

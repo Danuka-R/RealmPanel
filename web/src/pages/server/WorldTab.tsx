@@ -9,7 +9,7 @@ import {
   type WorldResponse,
   type WorldTemplate,
 } from '../../api';
-import { useAuth } from '../../auth';
+import { useCan } from '../../auth';
 import { useResource } from '../../hooks';
 import { Badge, Button, EmptyState, Field, IconButton, LoadingBlock, Modal, Notice, useConfirm, useToast } from '../../ui';
 import { formatBytes, formatDateTime } from '../../format';
@@ -40,7 +40,7 @@ function templateFlatLayers(t: WorldTemplate): string {
 export function WorldTab({ server, onServerChange }: { server: Server; onServerChange: (s: Server) => void }) {
   const toast = useToast();
   const confirm = useConfirm();
-  const { can } = useAuth();
+  const can = useCan();
   const canWrite = can('server.world');
   const canViewPerformance = can('server.view');
 

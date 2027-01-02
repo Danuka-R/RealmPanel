@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, CircleAlert, CircleCheck, Download, ExternalLink, PackageSearch, Search, Sparkles } from 'lucide-react';
 import { api, errorMessage, type Addon, type ResolvedAddon, type ResolveResult, type SearchHit, type SearchResult, type Server } from '../../api';
-import { useAuth } from '../../auth';
+import { useCan } from '../../auth';
 import { Badge, Button, EmptyState, LoadingBlock, Modal, Notice, Spinner, Toggle, useToast } from '../../ui';
 import { formatBytes, formatNumber, timeAgo } from '../../format';
 
@@ -49,7 +49,7 @@ function modrinthPageType(hit: Pick<SearchHit, 'all_project_types' | 'project_ty
 
 export function ModrinthBrowser({ server, onInstalled, onClose }: { server: Server; onInstalled: (addons: Addon[]) => void; onClose: () => void }) {
   const toast = useToast();
-  const { can } = useAuth();
+  const can = useCan();
   const canInstall = can('server.addons.install');
   const [query, setQuery] = useState('');
   const [debounced, setDebounced] = useState('');

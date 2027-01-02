@@ -147,7 +147,51 @@ export interface Server {
   maxConnectionsPerIp: number;
   connectionThrottleMs: number;
   encryptBackups: boolean;
+  /** Effective role and permissions on this server (includes per-server sharing grants). */
+  role?: Role;
+  roleLabel?: string;
+  isOwner?: boolean;
+  shared?: boolean;
+  permissions?: string[];
   status: ServerStatus;
+}
+
+export interface ServerAccessEntry {
+  id: string | null;
+  userId: string;
+  username: string;
+  role: Role;
+  roleLabel: string;
+  isOwner: boolean;
+  removable: boolean;
+  permissions: string[];
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface ServerAccessUser {
+  id: string;
+  username: string;
+  role: Role;
+  roleLabel: string;
+  isOwner: boolean;
+  hasAccess: boolean;
+}
+
+export interface ServerAccessRole {
+  key: Role;
+  name: string;
+  builtin: boolean;
+  description: string | null;
+  permissions: string[];
+}
+
+export interface ServerAccessResponse {
+  owner: { id: string; username: string; role: Role; roleLabel: string };
+  access: ServerAccessEntry[];
+  entries?: ServerAccessEntry[];
+  users: ServerAccessUser[];
+  roles: ServerAccessRole[];
 }
 
 export type ProxyMode = 'none' | 'velocity' | 'tcpShield' | 'bungeeguard';
@@ -359,7 +403,11 @@ export interface AuditResponse {
 }
 
 export interface AdminUser extends User {
+  /** Total servers this user can access (owned plus shared with them). */
   serverCount: number;
+  accessibleServerCount?: number;
+  ownedServerCount?: number;
+  sharedServerCount?: number;
   twoFactorEnabled?: boolean;
 }
 

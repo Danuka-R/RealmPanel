@@ -23,7 +23,7 @@ import {
   type AddonSafetyResponse,
   type Server,
 } from '../../api';
-import { useAuth } from '../../auth';
+import { useCan } from '../../auth';
 import { useResource } from '../../hooks';
 import { Badge, Button, EmptyState, IconButton, LoadingBlock, Notice, Toggle, useConfirm, useToast } from '../../ui';
 import { formatDateTime, timeAgo } from '../../format';
@@ -32,7 +32,7 @@ import { ModrinthBrowser, ProjectIcon } from './ModrinthBrowser';
 export function AddonsTab({ server }: { server: Server }) {
   const toast = useToast();
   const confirm = useConfirm();
-  const { can } = useAuth();
+  const can = useCan();
   const canInstall = can('server.addons.install');
   const canRemove = can('server.addons.remove');
   const canToggle = can('server.addons.toggle');

@@ -14,7 +14,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { api, ApiError, downloadFile, errorMessage, type FileListing, type Server } from '../../api';
-import { useAuth } from '../../auth';
+import { useCan } from '../../auth';
 import { useResource } from '../../hooks';
 import { Button, EmptyState, Field, IconButton, LoadingBlock, Modal, Notice, useConfirm, useToast } from '../../ui';
 import { formatBytes, formatDateTime } from '../../format';
@@ -29,7 +29,7 @@ interface EditorState {
 export function FilesTab({ server }: { server: Server }) {
   const toast = useToast();
   const confirm = useConfirm();
-  const { can } = useAuth();
+  const can = useCan();
   const canWrite = can('server.files.write');
   const [path, setPath] = useState('');
   const [uploading, setUploading] = useState(false);

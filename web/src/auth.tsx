@@ -159,3 +159,22 @@ export function useAuth(): AuthContextValue {
   if (!ctx) throw new Error('useAuth must be used inside AuthProvider');
   return ctx;
 }
+
+/** Effective permissions for the currently open server (includes per-server sharing grants). */
+const ServerPermissionsContext = createContext<string[] | null>(null);
+
+export function ServerPermissionsProvider({ permissions, children }: { permissions: string[] | null; children: ReactNode }) {
+  return <ServerPermissionsContext.Provider value={permissions}>{children}</ServerPermissionsContext.Provider>;
+}
+
+/**
+ * Permission check for components that can render inside a server page.
+ * On a server page the backend-provided effective permissions for that server are used;
+ * everywhere else this falls back to the signed-in user's global role permissions.
+ */
+export function useCan(): (permission: string) => boolean {
+  const { can } = useAuth();
+  const serverPermissions = useContext(ServerPermissionsContext);
+  if (!serverPermissions) return can;
+  return (permission: string) => serverPermissions.includes(permission) || serverPermissions.includes('*');
+}

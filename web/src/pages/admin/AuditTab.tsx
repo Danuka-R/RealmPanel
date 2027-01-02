@@ -19,6 +19,7 @@ const GROUP_LABELS: Record<string, string> = {
   settings: 'Panel settings',
   player: 'Player lists',
   role: 'Roles & permissions',
+  access: 'Server access sharing',
   security: 'Security & updates',
   system: 'VPS & swap',
 };

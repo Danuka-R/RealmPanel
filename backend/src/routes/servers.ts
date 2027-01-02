@@ -20,11 +20,13 @@ import {
   actorOf,
   clientIp,
   currentUser,
-  hasPermission,
   parseBody,
   requirePermission,
+  requireServerAccess,
+  requireServerActionPermission,
   requireServerPermission,
   serializeServer,
+  serverAccessFor,
 } from './helpers.js';
 
 export const WORLD_TYPES = ['normal', 'flat', 'superflat'] as const;
@@ -172,8 +174,17 @@ async function createServerRecord(
     details: `Created ${TYPE_LABELS[row.type]} ${row.mc_version}${row.loader_version ? ` (${row.loader_version})` : ''} with ${row.ram_mb} MB RAM on port ${row.port}`,
     ip: clientIp(req),
   });
-  return { server: serializeServer(ctx, ctx.servers.getServerRow(row.id) ?? row, await ctx.servers.getStatus(row, { sample: false })) };
+  const fresh = ctx.servers.getServerRow(row.id) ?? row;
+  const access = serverAccessFor(ctx, user, fresh);
+  return { server: serializeServer(ctx, fresh, await ctx.servers.getStatus(fresh, { sample: false }), access ?? undefined) };
 }
+
+function serializeForRequest(ctx: AppContext, req: FastifyRequest, server: ServerRow, status: ServerRowStatus) {
+  const access = serverAccessFor(ctx, currentUser(req), server);
+  return serializeServer(ctx, server, status, access ?? undefined);
+}
+
+type ServerRowStatus = Parameters<typeof serializeServer>[2];
 
 export async function serverRoutes(app: FastifyInstance): Promise<void> {
   const { ctx } = app;
@@ -182,14 +193,25 @@ export async function serverRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/servers', async (req) => {
     const user = currentUser(req);
-    if (!hasPermission(req, 'server.view')) return { servers: [] };
-    const rows = ctx.db.prepare('SELECT * FROM servers WHERE user_id = ? ORDER BY created_at ASC').all(user.id) as ServerRow[];
+    const rows = ctx.db
+      .prepare(
+        `SELECT s.* FROM servers s
+         WHERE s.user_id = ?
+            OR EXISTS (SELECT 1 FROM server_access sa WHERE sa.server_id = s.id AND sa.user_id = ?)
+         ORDER BY s.created_at ASC`,
+      )
+      .all(user.id, user.id) as ServerRow[];
+    const visible = rows
+      .map((row) => ({ row, access: serverAccessFor(ctx, user, row) }))
+      .filter((entry): entry is { row: ServerRow; access: NonNullable<ReturnType<typeof serverAccessFor>> } =>
+        Boolean(entry.access && entry.access.permissions.includes('server.view')),
+      );
     const servers = await Promise.all(
-      rows.map(async (row) => {
+      visible.map(async ({ row, access }) => {
         try {
-          return serializeServer(ctx, row, await ctx.servers.getStatus(row, { sample: false }));
+          return serializeServer(ctx, row, await ctx.servers.getStatus(row, { sample: false }), access);
         } catch {
-          return serializeServer(ctx, row, await ctx.servers.getStatus(row, { sample: false }).catch(() => buildFallbackStatus(row)));
+          return serializeServer(ctx, row, await ctx.servers.getStatus(row, { sample: false }).catch(() => buildFallbackStatus(row)), access);
         }
       }),
     );
@@ -307,7 +329,7 @@ export async function serverRoutes(app: FastifyInstance): Promise<void> {
       });
       reply.code(201);
       return {
-        server: serializeServer(ctx, ctx.servers.getServerRow(row.id) ?? row, await ctx.servers.getStatus(row, { sample: false })),
+        server: serializeForRequest(ctx, req, ctx.servers.getServerRow(row.id) ?? row, await ctx.servers.getStatus(row, { sample: false })),
       };
     } finally {
       if (tmpFile) await fs.promises.rm(tmpFile, { force: true }).catch(() => undefined);
@@ -317,9 +339,9 @@ export async function serverRoutes(app: FastifyInstance): Promise<void> {
   // ---------------------------------------------------------------- single server
 
   app.get('/api/servers/:id', async (req) => {
-    const server = requireServerPermission(ctx, req, 'server.view');
-    const status = await ctx.servers.getStatus(server);
-    return { server: serializeServer(ctx, server, status) };
+    const access = requireServerAccess(ctx, req, 'server.view');
+    const status = await ctx.servers.getStatus(access.server);
+    return { server: serializeServer(ctx, access.server, status, access) };
   });
 
   app.patch('/api/servers/:id', async (req) => {
@@ -399,7 +421,7 @@ export async function serverRoutes(app: FastifyInstance): Promise<void> {
       ctx.audit.log({ user, action: 'server.update', server, details: `Updated server settings: ${Object.keys(body).join(', ')}`, ip: clientIp(req) });
     }
     const fresh = ctx.servers.getServerRow(server.id)!;
-    return { server: serializeServer(ctx, fresh, await ctx.servers.getStatus(fresh, { sample: false })) };
+    return { server: serializeForRequest(ctx, req, fresh, await ctx.servers.getStatus(fresh, { sample: false })) };
   });
 
   app.delete('/api/servers/:id', async (req) => {
@@ -419,7 +441,7 @@ export async function serverRoutes(app: FastifyInstance): Promise<void> {
     const fresh = ctx.servers.getServerRow(server.id)!;
     ctx.servers.startInstall(fresh, actorOf(req));
     const row = ctx.servers.getServerRow(server.id)!;
-    return { server: serializeServer(ctx, row, await ctx.servers.getStatus(row, { sample: false })) };
+    return { server: serializeForRequest(ctx, req, row, await ctx.servers.getStatus(row, { sample: false })) };
   });
 
   // ---------------------------------------------------------------- power & status
@@ -431,16 +453,16 @@ export async function serverRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/api/servers/:id/power', async (req) => {
-    const server = requireServerPermission(ctx, req, 'server.view');
+    const access = requireServerAccess(ctx, req, 'server.view');
     const actor = actorOf(req);
     const body = parseBody(powerSchema, req.body);
-    requirePermission(req, `server.${body.action}` as 'server.start');
-    if (body.action === 'start') await ctx.servers.start(server, actor);
-    else if (body.action === 'stop') await ctx.servers.stop(server, actor);
-    else if (body.action === 'restart') await ctx.servers.restart(server, actor);
-    else await ctx.servers.kill(server, actor);
-    const fresh = ctx.servers.getServerRow(server.id)!;
-    return { server: serializeServer(ctx, fresh, await ctx.servers.getStatus(fresh, { sample: false })) };
+    requireServerActionPermission(access, `server.${body.action}` as 'server.start');
+    if (body.action === 'start') await ctx.servers.start(access.server, actor);
+    else if (body.action === 'stop') await ctx.servers.stop(access.server, actor);
+    else if (body.action === 'restart') await ctx.servers.restart(access.server, actor);
+    else await ctx.servers.kill(access.server, actor);
+    const fresh = ctx.servers.getServerRow(access.server.id)!;
+    return { server: serializeForRequest(ctx, req, fresh, await ctx.servers.getStatus(fresh, { sample: false })) };
   });
 
   // ---------------------------------------------------------------- console
@@ -539,7 +561,7 @@ export async function serverRoutes(app: FastifyInstance): Promise<void> {
     });
     const fresh = ctx.servers.getServerRow(server.id)!;
     const props = await ctx.servers.readProperties(fresh);
-    return { ...props, serverPort: fresh.port, server: serializeServer(ctx, fresh, await ctx.servers.getStatus(fresh, { sample: false })) };
+    return { ...props, serverPort: fresh.port, server: serializeForRequest(ctx, req, fresh, await ctx.servers.getStatus(fresh, { sample: false })) };
   });
 
   // ---------------------------------------------------------------- players
@@ -599,7 +621,7 @@ export async function serverRoutes(app: FastifyInstance): Promise<void> {
     await ctx.servers.changeVersion(server, { type: body.type, mcVersion: body.mcVersion, loaderVersion: body.loaderVersion ?? null }, actorOf(req));
     reply.code(202);
     const fresh = ctx.servers.getServerRow(server.id)!;
-    return { ok: true, server: serializeServer(ctx, fresh, await ctx.servers.getStatus(fresh, { sample: false })) };
+    return { ok: true, server: serializeForRequest(ctx, req, fresh, await ctx.servers.getStatus(fresh, { sample: false })) };
   });
 
   // ---------------------------------------------------------------- scheduled tasks

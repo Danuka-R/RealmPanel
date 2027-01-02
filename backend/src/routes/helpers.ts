@@ -72,6 +72,38 @@ export function actorOf(req: FastifyRequest): BackupActor {
   return { user: { id: user.id, username: user.username }, ip: clientIp(req) };
 }
 
+export interface ServerAccessInfo {
+  server: ServerRow;
+  isOwner: boolean;
+  /** Effective role for this server: the owner's panel role, or the role granted on this shared server. */
+  role: string;
+  permissions: string[];
+}
+
+/** Resolves access to a server for one user. Owners use their panel role; other users need an explicit grant. */
+export function serverAccessFor(ctx: AppContext, user: Pick<UserRow, 'id' | 'role'>, server: ServerRow): ServerAccessInfo | null {
+  if (server.user_id === user.id) {
+    return { server, isOwner: true, role: user.role, permissions: ctx.roles.permissionsForUser(user) };
+  }
+  const grant = ctx.db.prepare('SELECT role FROM server_access WHERE server_id = ? AND user_id = ?').get(server.id, user.id) as
+    | { role: string }
+    | undefined;
+  if (!grant) return null;
+  // The per-server grant role is the effective role on this server. No implicit access from a panel role.
+  return { server, isOwner: false, role: grant.role, permissions: ctx.roles.permissionsForRole(grant.role) };
+}
+
+/** Loads a server the signed-in user owns or has been granted access to. Missing access is reported as 404. */
+export function getServerAccess(ctx: AppContext, req: FastifyRequest): ServerAccessInfo {
+  const id = (req.params as { id?: string }).id ?? '';
+  const user = currentUser(req);
+  const row = ctx.db.prepare('SELECT * FROM servers WHERE id = ?').get(id) as ServerRow | undefined;
+  if (!row) throw notFound('Server not found');
+  const access = serverAccessFor(ctx, user, row);
+  if (!access) throw notFound('Server not found');
+  return access;
+}
+
 /** Loads a server owned by the signed-in user. Other users' servers are reported as 404. */
 export function getOwnedServer(ctx: AppContext, req: FastifyRequest): ServerRow {
   const id = (req.params as { id?: string }).id ?? '';
@@ -81,14 +113,36 @@ export function getOwnedServer(ctx: AppContext, req: FastifyRequest): ServerRow 
   return row;
 }
 
+/** Loads a server and requires that the signed-in user owns it (used for access management). */
+export function requireServerOwner(ctx: AppContext, req: FastifyRequest): ServerRow {
+  const access = getServerAccess(ctx, req);
+  if (!access.isOwner) {
+    throw forbidden('Only the server owner can manage access to this server', 'OWNER_ONLY');
+  }
+  return access.server;
+}
+
 /**
- * Loads an owned server and checks one permission of the signed-in role.
- * Order matters: 404 for servers the user does not own (no information leak), then 403 for a missing permission.
+ * Loads an accessible server and checks one effective permission for it.
+ * Order matters: 404 when the user has no access (no information leak), then 403 for a missing permission.
  */
+export function requireServerAccess(ctx: AppContext, req: FastifyRequest, permission: Permission | string): ServerAccessInfo {
+  const access = getServerAccess(ctx, req);
+  if (!access.permissions.includes(permission)) {
+    throw forbidden(`Your role does not allow this action (missing permission: ${permission})`, 'PERMISSION_DENIED', { permission });
+  }
+  return access;
+}
+
 export function requireServerPermission(ctx: AppContext, req: FastifyRequest, permission: Permission | string): ServerRow {
-  const server = getOwnedServer(ctx, req);
-  requirePermission(req, permission);
-  return server;
+  return requireServerAccess(ctx, req, permission).server;
+}
+
+/** Checks an effective permission against an already-loaded server access record. */
+export function requireServerActionPermission(access: ServerAccessInfo, permission: Permission | string): void {
+  if (!access.permissions.includes(permission)) {
+    throw forbidden(`Your role does not allow this action (missing permission: ${permission})`, 'PERMISSION_DENIED', { permission });
+  }
 }
 
 export function parseBody<T>(schema: z.ZodType<T>, data: unknown): T {
@@ -106,7 +160,12 @@ export function parseQuery<T>(schema: z.ZodType<T>, data: unknown): T {
   return parseBody(schema, data);
 }
 
-export function serializeServer(ctx: AppContext, server: ServerRow, status: ServerStatus) {
+export function serializeServer(
+  ctx: AppContext,
+  server: ServerRow,
+  status: ServerStatus,
+  access?: Pick<ServerAccessInfo, 'role' | 'isOwner' | 'permissions'>,
+) {
   return {
     id: server.id,
     name: server.name,
@@ -163,8 +222,28 @@ export function serializeServer(ctx: AppContext, server: ServerRow, status: Serv
     maxConnectionsPerIp: server.max_connections_per_ip ?? 0,
     connectionThrottleMs: server.connection_throttle_ms ?? 0,
     encryptBackups: server.encrypt_backups === 1,
+    ...(access
+      ? {
+          role: access.role,
+          roleLabel: ctx.roles.roleLabel(access.role),
+          isOwner: access.isOwner,
+          shared: !access.isOwner,
+          permissions: access.permissions,
+        }
+      : {}),
     status,
   };
+}
+
+/** Serializes a server with the requesting user's effective role and permissions. */
+export function serializeServerForRequest(
+  ctx: AppContext,
+  req: FastifyRequest,
+  server: ServerRow,
+  status: Parameters<typeof serializeServer>[2],
+) {
+  const access = serverAccessFor(ctx, currentUser(req), server);
+  return serializeServer(ctx, server, status, access ?? undefined);
 }
 
 /** Very small helper to run an async task without blocking the HTTP response. */

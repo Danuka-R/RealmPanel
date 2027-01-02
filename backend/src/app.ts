@@ -21,6 +21,7 @@ import { playerRoutes } from './routes/players.js';
 import { roleRoutes } from './routes/roles.js';
 import { securityRoutes } from './routes/security.js';
 import { serverRoutes } from './routes/servers.js';
+import { serverAccessRoutes } from './routes/server-access.js';
 import { serverSecurityRoutes } from './routes/server-security.js';
 import { serverToolRoutes } from './routes/server-tools.js';
 import { userRoutes } from './routes/users.js';
@@ -164,6 +165,7 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
   await roleRoutes(app);
   await versionRoutes(app);
   await serverRoutes(app);
+  await serverAccessRoutes(app);
   await serverToolRoutes(app);
   await serverSecurityRoutes(app);
   await playerRoutes(app);

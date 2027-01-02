@@ -20,7 +20,7 @@ import {
   Users,
 } from 'lucide-react';
 import { api, errorMessage, type Server } from '../../api';
-import { useAuth } from '../../auth';
+import { ServerPermissionsProvider, useAuth } from '../../auth';
 import { useResource } from '../../hooks';
 import { Badge, Button, EmptyState, LoadingBlock, Notice, PowerButtons, StatusPill, useConfirm, useToast } from '../../ui';
 import { formatMb } from '../../format';
@@ -66,14 +66,24 @@ export function ServerPage() {
   const navigate = useNavigate();
   const toast = useToast();
   const confirm = useConfirm();
-  const { can } = useAuth();
+  const { can: globalCan } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const [powerBusy, setPowerBusy] = useState<string | null>(null);
 
   const res = useResource<{ server: Server }>(() => api.get<{ server: Server }>(`/api/servers/${id}`), [id], { intervalMs: 5000, enabled: Boolean(id) });
   const server = res.data?.server ?? null;
+  const serverPermissions = server?.permissions;
 
-  // Every tab and button follows the signed-in role's permissions. The backend enforces the same rules on every request.
+  // Shared servers use the effective per-server role returned by the backend; owned servers fall back to the panel role.
+  const can = useCallback(
+    (permission: string) => {
+      if (serverPermissions) return serverPermissions.includes(permission) || serverPermissions.includes('*');
+      return globalCan(permission);
+    },
+    [serverPermissions, globalCan],
+  );
+
+  // Every tab and button follows the effective role permissions for this server. The backend enforces the same rules on every request.
   const tabs = useMemo<TabDef[]>(() => {
     const list: TabDef[] = [];
     if (can('server.view')) {
@@ -93,9 +103,11 @@ export function ServerPage() {
     if (can('server.properties')) list.push({ id: 'properties', label: 'Properties', icon: SlidersHorizontal });
     if (can('server.versions')) list.push({ id: 'version', label: 'Version', icon: ArrowRightLeft });
     if (can('server.schedules')) list.push({ id: 'schedule', label: 'Schedules', icon: CalendarClock });
-    if (can('server.properties') || can('server.clone') || can('server.delete')) list.push({ id: 'settings', label: 'Settings', icon: Settings });
+    if (can('server.properties') || can('server.clone') || can('server.delete') || server?.isOwner) {
+      list.push({ id: 'settings', label: 'Settings', icon: Settings });
+    }
     return list;
-  }, [server?.addonKind, can]);
+  }, [server?.addonKind, server?.isOwner, can]);
 
   const requestedTab = (searchParams.get('tab') ?? 'console') as TabId;
   const activeTab: TabId | null = tabs.some((t) => t.id === requestedTab) ? requestedTab : (tabs[0]?.id ?? null);
@@ -164,7 +176,7 @@ export function ServerPage() {
           <EmptyState
             icon={<ServerIcon size={34} />}
             title="Server not found"
-            text={res.error && !/not found/i.test(res.error) ? res.error : 'This server does not exist, or it belongs to another account. Servers are private to their owner.'}
+            text={res.error && !/not found/i.test(res.error) ? res.error : 'This server does not exist, or it has not been shared with your account. Ask the server owner to grant you access.'}
             action={
               <div className="row">
                 <Button variant="outline" icon={<ArrowLeft size={16} />} onClick={() => navigate('/')}>
@@ -207,6 +219,7 @@ export function ServerPage() {
                   <Badge tone="slate">Java {server.javaVersion}</Badge>
                   <span className="muted small">Port {server.port}</span>
                   <span className="muted small">Max {formatMb(server.ramMb)} RAM</span>
+                  {server.shared && <Badge tone="blue">Shared · {server.roleLabel ?? server.role ?? 'Access'}</Badge>}
                   {server.lockdownMode && <Badge tone="red">Lockdown on</Badge>}
                 </div>
               </div>
@@ -257,8 +270,9 @@ export function ServerPage() {
             })}
           </div>
 
-          <div className="tab-panel" role="tabpanel">
-            {activeTab === 'console' && <ConsoleTab server={server} onServerChange={updateServer} />}
+          <ServerPermissionsProvider permissions={server.permissions ?? null}>
+            <div className="tab-panel" role="tabpanel">
+              {activeTab === 'console' && <ConsoleTab server={server} onServerChange={updateServer} />}
             {activeTab === 'performance' && <PerformanceTab serverId={server.id} />}
             {activeTab === 'files' && <FilesTab server={server} />}
             {activeTab === 'addons' && server.addonKind && <AddonsTab server={server} />}
@@ -279,9 +293,10 @@ export function ServerPage() {
                 onGoConsole={() => setTab('console')}
               />
             )}
-            {activeTab === 'schedule' && <ScheduleTab server={server} />}
-            {activeTab === 'settings' && <ServerSettingsTab server={server} onServerChange={updateServer} />}
-          </div>
+              {activeTab === 'schedule' && <ScheduleTab server={server} />}
+              {activeTab === 'settings' && <ServerSettingsTab server={server} onServerChange={updateServer} />}
+            </div>
+          </ServerPermissionsProvider>
         </>
       )}
       {!canSendCommands && st.state === 'online' && activeTab === 'console' && (

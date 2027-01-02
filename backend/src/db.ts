@@ -249,6 +249,19 @@ CREATE TABLE IF NOT EXISTS security_events (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_security_events_time ON security_events(created_at);
+
+CREATE TABLE IF NOT EXISTS server_access (
+  id TEXT PRIMARY KEY,
+  server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL,
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(server_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_server_access_server ON server_access(server_id);
+CREATE INDEX IF NOT EXISTS idx_server_access_user ON server_access(user_id);
 `;
 
 function tableSql(db: DB, table: string): string | null {

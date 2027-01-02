@@ -4,6 +4,7 @@ import { HttpError } from '../errors.js';
 import type { BackupActor } from '../services/backups.js';
 import type { ConsoleEvent } from '../services/servers.js';
 import type { ServerRow, UserRow } from '../types.js';
+import { serverAccessFor } from './helpers.js';
 
 interface WsClientMessage {
   type?: string;
@@ -40,18 +41,17 @@ export async function wsRoutes(app: FastifyInstance): Promise<void> {
       return;
     }
     const user: UserRow = auth.user;
-    const permissions = ctx.roles.permissionsForUser(user);
     const serverId = (req.params as { id: string }).id;
-    const server = ctx.db.prepare('SELECT * FROM servers WHERE id = ? AND user_id = ?').get(serverId, user.id) as ServerRow | undefined;
-    if (!server) {
+    const server = ctx.db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId) as ServerRow | undefined;
+    const access = server ? serverAccessFor(ctx, user, server) : null;
+    if (!server || !access) {
       fail(404, 'Server not found');
       return;
     }
-    if (!permissions.includes('server.view')) {
+    if (!access.permissions.includes('server.view')) {
       fail(403, 'Your role does not allow viewing this server');
       return;
     }
-    const canSendConsole = permissions.includes('server.console');
 
     const actor: BackupActor = { user: { id: user.id, username: user.username }, ip: req.ip ?? null };
     let closed = false;
@@ -88,8 +88,15 @@ export async function wsRoutes(app: FastifyInstance): Promise<void> {
           if (closed || sending) return;
           sending = true;
           const row = ctx.servers.getServerRow(server.id);
-          if (!row) {
+          const freshUser = ctx.auth.getUser(user.id);
+          const freshAccess = freshUser && row ? serverAccessFor(ctx, freshUser, row) : null;
+          if (!row || !freshAccess || !freshAccess.permissions.includes('server.view')) {
             cleanup();
+            try {
+              socket.close(freshAccess ? 4403 : 4404, 'Access changed');
+            } catch {
+              /* ignore */
+            }
             return;
           }
           void ctx.servers
@@ -129,19 +136,22 @@ export async function wsRoutes(app: FastifyInstance): Promise<void> {
         return;
       }
       if (msg.type === 'command') {
-        // Permission checks are repeated on every message so a role change applies immediately.
+        // Access and permission checks are repeated on every message so role changes and revoked grants apply immediately.
         const fresh = ctx.auth.getUser(user.id);
-        if (!fresh || !ctx.roles.hasPermission(fresh, 'server.console')) {
-          sendJson(socket, { type: 'error', code: 'PERMISSION_DENIED', message: 'Your role does not allow sending console commands' });
-          return;
-        }
-        if (!canSendConsole) {
-          sendJson(socket, { type: 'error', code: 'PERMISSION_DENIED', message: 'Your role does not allow sending console commands' });
-          return;
-        }
         const row = ctx.servers.getServerRow(server.id);
-        if (!row) {
-          sendJson(socket, { type: 'error', message: 'Server not found' });
+        const freshAccess = fresh && row ? serverAccessFor(ctx, fresh, row) : null;
+        if (!row || !freshAccess) {
+          sendJson(socket, { type: 'error', code: 'NOT_FOUND', message: 'Server not found' });
+          cleanup();
+          try {
+            socket.close(4404, 'Access revoked');
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+        if (!freshAccess.permissions.includes('server.console')) {
+          sendJson(socket, { type: 'error', code: 'PERMISSION_DENIED', message: 'Your role does not allow sending console commands' });
           return;
         }
         ctx.servers

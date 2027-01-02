@@ -29,7 +29,7 @@ function isRecentCrash(lastCrash: { at: string; exitCode: number | null } | null
 }
 
 export function ServersScreen({ navigation }: Props) {
-  const { session, signOut, can } = useAuth();
+  const { session, signOut, can: globalCan } = useAuth();
   const toast = useToast();
   const insets = useSafeAreaInsets();
   const [servers, setServers] = useState<Server[] | null>(null);
@@ -194,6 +194,8 @@ export function ServersScreen({ navigation }: Props) {
     const anyBusy = Boolean(current);
     const installing = st.state === 'installing';
     const showInstall = item.installState === 'installing' || installing;
+    const can = (permission: string) =>
+      item.permissions ? item.permissions.includes(permission) || item.permissions.includes('*') : globalCan(permission);
     const canStart = can('server.start');
     const canStop = can('server.stop');
     const canRestart = can('server.restart');
@@ -213,6 +215,11 @@ export function ServersScreen({ navigation }: Props) {
             <Text style={styles.serverMeta} numberOfLines={1}>
               {item.typeLabel} · {item.versionLabel} · Java {item.javaVersion}
             </Text>
+            {item.shared ? (
+              <View style={{ flexDirection: 'row', marginTop: 5 }}>
+                <Badge label={`Shared · ${item.roleLabel ?? item.role ?? 'Access'}`} tone="blue" />
+              </View>
+            ) : null}
           </View>
           <StatusPill state={st.state} />
         </View>

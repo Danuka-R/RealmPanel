@@ -2,14 +2,15 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AlertTriangle, Copy, Info, Pencil, Save, Server as ServerIcon, Trash2 } from 'lucide-react';
 import { api, errorMessage, type Server } from '../../api';
-import { useAuth } from '../../auth';
+import { useCan } from '../../auth';
 import { Button, Field, Modal, Notice, useToast } from '../../ui';
 import { formatDateTime, formatMb } from '../../format';
+import { ServerAccessCard } from './AccessCard';
 
 export function ServerSettingsTab({ server, onServerChange }: { server: Server; onServerChange: (s: Server) => void }) {
   const toast = useToast();
   const navigate = useNavigate();
-  const { can } = useAuth();
+  const can = useCan();
   const canRename = can('server.properties');
   const canDelete = can('server.delete');
   const canClone = can('server.clone');
@@ -196,6 +197,8 @@ export function ServerSettingsTab({ server, onServerChange }: { server: Server; 
           </div>
         </section>
       </div>
+
+      {server.isOwner && <ServerAccessCard server={server} />}
 
       {canClone && (
         <section className="card">

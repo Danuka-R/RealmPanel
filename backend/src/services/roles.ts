@@ -187,7 +187,11 @@ export class RoleService {
     const row = this.getCustomById(id);
     if (!row) throw notFound('Custom role not found. Built-in roles cannot be deleted.');
     const inUse = (this.db.prepare('SELECT COUNT(*) AS c FROM users WHERE role = ?').get(row.key) as { c: number }).c;
-    if (inUse > 0) throw conflict(`This role is still assigned to ${inUse} user(s). Move them to another role first.`, 'ROLE_IN_USE');
+    const shared = (this.db.prepare('SELECT COUNT(*) AS c FROM server_access WHERE role = ?').get(row.key) as { c: number }).c;
+    if (inUse > 0 || shared > 0) {
+      const parts = [inUse > 0 ? `${inUse} user(s)` : null, shared > 0 ? `${shared} shared server access grant(s)` : null].filter(Boolean).join(' and ');
+      throw conflict(`This role is still assigned to ${parts}. Move them to another role first.`, 'ROLE_IN_USE');
+    }
     this.db.prepare('DELETE FROM roles WHERE id = ?').run(row.id);
   }
 }

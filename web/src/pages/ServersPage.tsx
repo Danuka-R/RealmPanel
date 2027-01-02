@@ -13,7 +13,6 @@ export function ServersPage() {
   const confirm = useConfirm();
   const { can } = useAuth();
   const canCreate = can('server.create');
-  const powerAllowed = { start: can('server.start'), stop: can('server.stop'), restart: can('server.restart'), kill: can('server.kill') };
   const [searchParams] = useSearchParams();
   const driveResult = searchParams.get('drive');
   const driveMessage = searchParams.get('message');
@@ -111,7 +110,7 @@ export function ServersPage() {
             text={
               canCreate
                 ? 'Create your first Minecraft server. Pick Paper, Fabric, Forge, Vanilla or upload your own jar — RealmPanel installs everything for you.'
-                : 'Your role can only see servers assigned to you. Ask an owner or administrator to give your account access.'
+                : 'Servers shared with your account will appear here. Ask the server owner to share a server with you.'
             }
             action={
               canCreate ? (
@@ -156,6 +155,8 @@ export function ServersPage() {
               const st = s.status;
               const installing = s.installState === 'installing' || st.state === 'installing';
               const crashed = st.state === 'offline' && st.lastCrash;
+              const serverCan = (permission: string) => (s.permissions ? s.permissions.includes(permission) || s.permissions.includes('*') : can(permission));
+              const allowed = { start: serverCan('server.start'), stop: serverCan('server.stop'), restart: serverCan('server.restart'), kill: serverCan('server.kill') };
               return (
                 <article
                   key={s.id}
@@ -177,6 +178,9 @@ export function ServersPage() {
                       <div className="server-card-tags">
                         <Badge tone="teal">{s.typeLabel}</Badge>
                         <span className="muted small">{s.versionLabel}</span>
+                        {s.shared && (
+                          <Badge tone="blue">Shared · {s.roleLabel ?? s.role ?? 'Access'}</Badge>
+                        )}
                       </div>
                     </div>
                     <StatusPill state={st.state} />
@@ -227,7 +231,7 @@ export function ServersPage() {
                     <PowerButtons
                       state={st.state}
                       busy={busy[s.id] ?? null}
-                      allowed={powerAllowed}
+                      allowed={allowed}
                       onAction={(action) => void power(s, action)}
                     />
                   </div>

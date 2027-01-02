@@ -88,7 +88,13 @@ export function UsersTab() {
     setCreateError(null);
     try {
       const r = await api.post<{ user: AdminUser }>('/api/users', { username: newUsername.trim(), password: newPassword, role: newRole });
-      res.setData((cur) => ({ users: [...(cur?.users ?? []), { ...r.user, serverCount: 0, twoFactorEnabled: false }], roles: cur?.roles ?? [] }));
+      res.setData((cur) => ({
+        users: [
+          ...(cur?.users ?? []),
+          { ...r.user, serverCount: 0, ownedServerCount: 0, sharedServerCount: 0, accessibleServerCount: 0, twoFactorEnabled: false },
+        ],
+        roles: cur?.roles ?? [],
+      }));
       toast.success(`User “${r.user.username}” created. Share the username and password with them securely.`);
       setCreateOpen(false);
     } catch (err) {
@@ -161,18 +167,21 @@ export function UsersTab() {
   };
 
   const removeUser = async (target: AdminUser) => {
+    const owned = target.ownedServerCount ?? target.serverCount;
+    const shared = target.sharedServerCount ?? 0;
     const ok = await confirm({
       title: `Delete user “${target.username}”?`,
       message: (
         <>
           <p>
             The account will be removed immediately and {target.username} will be signed out.
-            {target.serverCount > 0 ? ` Their ${target.serverCount} server${target.serverCount === 1 ? '' : 's'} will be stopped and deleted, including files, local backups and Google Drive backups.` : ' They do not own any servers.'}
+            {owned > 0 ? ` Their ${owned} server${owned === 1 ? '' : 's'} will be stopped and deleted, including files, local backups and Google Drive backups.` : ' They do not own any servers.'}
+            {shared > 0 ? ` Their access to ${shared} shared server${shared === 1 ? '' : 's'} will also be removed.` : ''}
           </p>
           <p className="muted small">This cannot be undone.</p>
         </>
       ),
-      confirmLabel: target.serverCount > 0 ? `Delete user and ${target.serverCount} server${target.serverCount === 1 ? '' : 's'}` : 'Delete user',
+      confirmLabel: owned > 0 ? `Delete user and ${owned} server${owned === 1 ? '' : 's'}` : 'Delete user',
       danger: true,
     });
     if (!ok) return;
@@ -198,7 +207,7 @@ export function UsersTab() {
               {users.length > 0 && <Badge tone="slate">{users.length}</Badge>}
             </h2>
             <p className="card-subtitle">
-              Create accounts for the people who should use this panel. Every user only sees and manages their own servers — administrators do not get access to other people&apos;s servers.
+              Create accounts for the people who should use this panel. Users manage their own servers and any servers shared with them — sharing is explicit per server, so administrators do not get access to other people&apos;s servers unless the owner shares it.
             </p>
           </div>
           <div className="row wrap">
@@ -251,7 +260,14 @@ export function UsersTab() {
                         {self && <Badge tone="slate">{u.permissions?.length ?? 0} permissions</Badge>}
                       </div>
                       <div className="muted small user-meta">
-                        <span>{u.serverCount} server{u.serverCount === 1 ? '' : 's'}</span>
+                        <span>
+                          {u.serverCount} accessible server{u.serverCount === 1 ? '' : 's'}
+                        </span>
+                        {(u.sharedServerCount ?? 0) > 0 && (
+                          <span>
+                            {u.ownedServerCount ?? 0} owned · {u.sharedServerCount} shared
+                          </span>
+                        )}
                         <span>Created {formatDateTime(u.createdAt)}</span>
                         <span>Last sign-in: {u.lastLoginAt ? timeAgo(u.lastLoginAt) : 'never'}</span>
                       </div>
@@ -313,8 +329,8 @@ export function UsersTab() {
           )}
           <Notice kind="info">
             <ShieldCheck size={14} /> <strong>Roles</strong> decide what each person may do. Panel roles (Owner, Admin) can manage the panel and users; server roles
-            (Moderator, Helper, Viewer, custom roles) only grant permissions on their own servers. No role can open another user&apos;s console, files, backups or
-            settings, and only an Owner can create or change another Owner.
+            (Moderator, Helper, Viewer, custom roles) grant permissions on the user&apos;s own servers or servers shared with them. A server owner can share a server from its
+            Settings tab; nobody else can open another user&apos;s console, files, backups or settings without a share, and only an Owner can create or change another Owner.
           </Notice>
         </div>
       </div>

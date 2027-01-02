@@ -33,7 +33,7 @@ export function ServerScreen({ route, navigation }: Props) {
   const { serverId, name: initialName } = route.params;
   const insets = useSafeAreaInsets();
   const toast = useToast();
-  const { can } = useAuth();
+  const { can: globalCan } = useAuth();
   const socket = useConsoleSocket(serverId);
   const [server, setServer] = useState<Server | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -134,6 +134,9 @@ export function ServerScreen({ route, navigation }: Props) {
   const st = server.status;
   const anyBusy = powerBusy !== null;
   const installing = st.state === 'installing' || server.installState === 'installing';
+  // Shared servers use the effective per-server role returned by the backend.
+  const can = (permission: string) =>
+    server.permissions ? server.permissions.includes(permission) || server.permissions.includes('*') : globalCan(permission);
   const canStart = can('server.start');
   const canStop = can('server.stop');
   const canRestart = can('server.restart');

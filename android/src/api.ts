@@ -102,6 +102,12 @@ export interface Server {
   lockdownMode?: boolean;
   whitelistEnforced?: boolean;
   encryptBackups?: boolean;
+  /** Effective role and permissions on this server (includes per-server sharing grants). */
+  role?: string;
+  roleLabel?: string;
+  isOwner?: boolean;
+  shared?: boolean;
+  permissions?: string[];
 }
 
 export interface Backup {

@@ -153,6 +153,16 @@ export interface AuditRow {
   created_at: string;
 }
 
+export interface ServerAccessRow {
+  id: string;
+  server_id: string;
+  user_id: string;
+  role: string;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface CustomRoleRow {
   id: string;
   key: string;
